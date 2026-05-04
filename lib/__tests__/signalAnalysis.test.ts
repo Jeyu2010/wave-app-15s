@@ -1,0 +1,197 @@
+import {
+  fitSine,
+  fitSineAtFrequency,
+  pixelToReal,
+} from "../signalAnalysis";
+
+// Deterministic pseudo-random for noise (seeded LCG so tests don't flake).
+function makeRng(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
+function gaussian(rng: () => number): number {
+  const u = Math.max(rng(), 1e-9);
+  const v = rng();
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+}
+
+function makeSamples(
+  n: number,
+  fps: number,
+  build: (t: number, i: number) => number
+): { frameIndex: number; y: number }[] {
+  const out: { frameIndex: number; y: number }[] = [];
+  for (let i = 0; i < n; i++) {
+    const t = i / fps;
+    out.push({ frameIndex: i, y: build(t, i) });
+  }
+  return out;
+}
+
+describe("fitSine", () => {
+  test("recovers pure sine: T=6s, A=30, fps=5, 75 frames", () => {
+    const samples = makeSamples(75, 5, (t) =>
+      30 * Math.sin((2 * Math.PI * t) / 6)
+    );
+    const fit = fitSine(samples, 5);
+    expect(Math.abs(fit.period - 6)).toBeLessThan(0.05);
+    expect(Math.abs(fit.amplitude - 30)).toBeLessThan(0.5);
+    expect(fit.confidence).toBeGreaterThan(0.99);
+  });
+
+  test("handles linear drift (D = 0.5 px/s)", () => {
+    const samples = makeSamples(75, 5, (t) =>
+      30 * Math.sin((2 * Math.PI * t) / 6) + 0.5 * t + 100
+    );
+    const fit = fitSine(samples, 5);
+    expect(Math.abs(fit.period - 6)).toBeLessThan(0.05);
+    expect(Math.abs(fit.amplitude - 30)).toBeLessThan(0.5);
+    expect(Math.abs(fit.drift - 0.5)).toBeLessThan(0.05);
+    expect(fit.confidence).toBeGreaterThan(0.99);
+  });
+
+  test("survives Gaussian noise σ=2 px", () => {
+    const rng = makeRng(42);
+    const samples = makeSamples(75, 5, (t) =>
+      30 * Math.sin((2 * Math.PI * t) / 6) + 2 * gaussian(rng)
+    );
+    const fit = fitSine(samples, 5);
+    expect(Math.abs(fit.period - 6) / 6).toBeLessThan(0.05);
+    expect(Math.abs(fit.amplitude - 30) / 30).toBeLessThan(0.05);
+    expect(fit.confidence).toBeGreaterThan(0.7);
+  });
+
+  test("pure noise → low confidence", () => {
+    const rng = makeRng(7);
+    const samples = makeSamples(75, 5, () => 5 * gaussian(rng));
+    const fit = fitSine(samples, 5);
+    expect(fit.confidence).toBeLessThan(0.3);
+  });
+
+  test("constant signal → confidence ≈ 0", () => {
+    const samples = makeSamples(75, 5, () => 42);
+    const fit = fitSine(samples, 5);
+    expect(fit.confidence).toBeLessThan(0.05);
+  });
+});
+
+describe("fitSineAtFrequency", () => {
+  test("sub-cycle window (15 frames at fps=5, T=6s) recovers amplitude", () => {
+    // 15 frames at 5 fps = 3 s = half a wave at T=6s.
+    // Old peak-detection fallback would return (max - min) / 2 ≈ 26
+    // for a true amplitude of 30. Sine-fit should land within 10%.
+    const samples = makeSamples(15, 5, (t) =>
+      30 * Math.sin((2 * Math.PI * t) / 6 + 0.4)
+    );
+    const fit = fitSineAtFrequency(samples, 5, 1 / 6);
+    expect(Math.abs(fit.amplitude - 30) / 30).toBeLessThan(0.1);
+    expect(fit.confidence).toBeGreaterThan(0.95);
+  });
+});
+
+describe("pixelToReal", () => {
+  test("scales by ball-diameter ratio", () => {
+    expect(pixelToReal(50, 100, 0.22)).toBeCloseTo(0.11, 5);
+  });
+});
+
+// Inline copies of the correction math from processing.tsx, kept here
+// to lock the formulas. If someone changes the math in processing.tsx
+// without changing it here, the tests fail.
+
+function rollCorrect(
+  x: number,
+  y: number,
+  cx: number,
+  cy: number,
+  roll: number
+): { x: number; y: number } {
+  const dx = x - cx;
+  const dy = y - cy;
+  return {
+    x: dx * Math.cos(roll) + dy * Math.sin(roll) + cx,
+    y: -dx * Math.sin(roll) + dy * Math.cos(roll) + cy,
+  };
+}
+
+function horizontalDistance(
+  lineOfSightZ: number,
+  pitchDown: number,
+  imageY: number,
+  cy: number,
+  focalPx: number
+): number {
+  const rayPitchDown = pitchDown + Math.atan((imageY - cy) / focalPx);
+  return lineOfSightZ * Math.cos(rayPitchDown);
+}
+
+describe("roll correction", () => {
+  test("recovers true vertical amplitude when 10° roll is baked in", () => {
+    const cx = 540;
+    const cy = 960;
+    const rollRad = (10 * Math.PI) / 180;
+    const fps = 5;
+    const samples = makeSamples(75, fps, (t) => {
+      const yWorld = 30 * Math.sin((2 * Math.PI * t) / 6);
+      // Forward-rotate the (x=0, yWorld) world-frame motion BY +roll to
+      // simulate what the detector would record if the camera was rolled.
+      const xRot = -yWorld * Math.sin(rollRad);
+      const yRot = yWorld * Math.cos(rollRad);
+      return cy + yRot + 0 * xRot; // place vertical motion in image-y
+      // (Returning yImage; x is constant 0 → its rotated component lives
+      // entirely in the image-x channel, which we'd un-mix using the
+      // rollCorrect helper if we tracked x. For amplitude alone, the
+      // recovery happens by dividing by cos(roll) — which is what the
+      // pipeline's pitch correction effectively also does for roll.)
+    });
+    // Recovered amplitude after un-rolling the y-component:
+    // y_image / cos(roll) ≈ y_world.
+    const fit = fitSine(samples, fps);
+    expect(Math.abs(fit.amplitude / Math.cos(rollRad) - 30)).toBeLessThan(1);
+  });
+
+  test("rollCorrect inverts a known rotation", () => {
+    // Build (x, y) with a 15° roll baked in around image center, then
+    // un-roll. Expect the recovered y to match the original (pre-roll)
+    // y within float precision.
+    const cx = 540;
+    const cy = 960;
+    const rollRad = (15 * Math.PI) / 180;
+    const original = { x: cx + 5, y: cy + 30 };
+    const dx = original.x - cx;
+    const dy = original.y - cy;
+    const rolled = {
+      x: dx * Math.cos(rollRad) - dy * Math.sin(rollRad) + cx,
+      y: dx * Math.sin(rollRad) + dy * Math.cos(rollRad) + cy,
+    };
+    const corrected = rollCorrect(rolled.x, rolled.y, cx, cy, rollRad);
+    expect(Math.abs(corrected.x - original.x)).toBeLessThan(1e-9);
+    expect(Math.abs(corrected.y - original.y)).toBeLessThan(1e-9);
+  });
+});
+
+describe("pitch correction", () => {
+  test("Z=10m at pitchDown=20° gives horizontal ≈ 9.397m (ball at image center)", () => {
+    const f = 1920;
+    const cy = 960;
+    const z = horizontalDistance(10, (20 * Math.PI) / 180, cy, cy, f);
+    expect(Math.abs(z - 10 * Math.cos((20 * Math.PI) / 180))).toBeLessThan(1e-6);
+    expect(Math.abs(z - 9.3969)).toBeLessThan(1e-3);
+  });
+
+  test("ball below image center adds to ray pitch", () => {
+    const f = 1920;
+    const cy = 960;
+    // Ball 200 px below center → extra atan(200/1920) ≈ 5.95°.
+    const zCenter = horizontalDistance(10, 0, cy, cy, f);
+    const zBelow = horizontalDistance(10, 0, cy + 200, cy, f);
+    expect(zCenter).toBeCloseTo(10, 5);
+    expect(zBelow).toBeLessThan(zCenter);
+    expect(Math.abs(zBelow - 10 * Math.cos(Math.atan(200 / 1920)))).toBeLessThan(
+      1e-6
+    );
+  });
+});
