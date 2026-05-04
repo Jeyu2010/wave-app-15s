@@ -18,7 +18,6 @@ import {
 } from "../lib/visionEngine";
 import {
   fitSine,
-  fitSineAtFrequency,
   pixelToReal,
 } from "../lib/signalAnalysis";
 import {
@@ -41,13 +40,9 @@ const ZERO_ORIENTATION: Orientation = { roll: 0, pitchDown: 0 };
 const FRAME_INTERVAL_MS = 200;
 const MAX_FRAMES = 1500;
 const FPS = 1000 / FRAME_INTERVAL_MS;
-const BASELINE_SEC = 15;
-const BASELINE_FRAMES = BASELINE_SEC * FPS;
-const TRIGGER_DISTANCE_M = 1.0;
-const STABILITY_WINDOW_SEC = 3;
-const STABILITY_FRAMES = STABILITY_WINDOW_SEC * FPS;
+const SEGMENT_SEC = 15;
+const SEGMENT_FRAMES = SEGMENT_SEC * FPS;
 const SMOOTHING_RADIUS = 2;
-const STABILITY_THRESHOLD_M = 0.3;
 
 type BallInfo = {
   id: number;
@@ -200,9 +195,24 @@ export default function ProcessingScreen() {
       setPhase("tracking");
       setStatus("Extracting & tracking frames...");
 
+      // Cap extraction to the actual recorded length when known —
+      // expo-video-thumbnails clamps past video end instead of failing,
+      // so without this we'd spend minutes extracting phantom duplicates.
+      const videoDurationMsRaw = params.videoDurationMs as string | undefined;
+      const videoDurationMs = videoDurationMsRaw
+        ? parseFloat(videoDurationMsRaw)
+        : NaN;
+      const effectiveMaxFrames =
+        isFinite(videoDurationMs) && videoDurationMs > 0
+          ? Math.min(MAX_FRAMES, Math.ceil(videoDurationMs / FRAME_INTERVAL_MS))
+          : MAX_FRAMES;
+
       let imageWidth = 0;
       let imageHeight = 0;
-      const extracted: string[] = [];
+      // `frameIndex` is the original time-grid position (idx * 200 ms),
+      // preserved across extraction failures so motion-correction lookups
+      // and segment boundaries don't skew when individual thumbnails fail.
+      const extracted: { uri: string; frameIndex: number }[] = [];
       let extractionDone = false;
 
       // Single-shot waiters notified after every batch (or at end).
@@ -224,13 +234,13 @@ export default function ProcessingScreen() {
         const MAX_LOOKAHEAD = 30; // soft cap on extracted-but-not-yet-tracked
         let consecutiveFails = 0;
         let stop = false;
-        for (let base = 0; base < MAX_FRAMES && !stop; base += CONCURRENCY) {
+        for (let base = 0; base < effectiveMaxFrames && !stop; base += CONCURRENCY) {
           // Backpressure — don't run extraction wildly ahead of tracking.
           while (extracted.length - trackedCount > MAX_LOOKAHEAD) {
             await new Promise((r) => setTimeout(r, 50));
           }
           const indices: number[] = [];
-          for (let k = 0; k < CONCURRENCY && base + k < MAX_FRAMES; k++) {
+          for (let k = 0; k < CONCURRENCY && base + k < effectiveMaxFrames; k++) {
             indices.push(base + k);
           }
           const results = await Promise.all(
@@ -245,10 +255,12 @@ export default function ProcessingScreen() {
               }
             })
           );
-          for (const r of results) {
+          for (let i = 0; i < results.length; i++) {
+            const r = results[i];
+            const originalIdx = indices[i];
             if (r) {
               consecutiveFails = 0;
-              extracted.push(r.uri);
+              extracted.push({ uri: r.uri, frameIndex: originalIdx });
               if (imageWidth === 0 && r.width) {
                 imageWidth = r.width;
                 imageHeight = r.height ?? 0;
@@ -293,7 +305,7 @@ export default function ProcessingScreen() {
           }
           if (f >= extracted.length) break;
 
-          const uri = extracted[f];
+          const { uri, frameIndex: actualFrameIndex } = extracted[f];
           try {
             const results = await detectBalls(
               webviewRef,
@@ -306,7 +318,7 @@ export default function ProcessingScreen() {
                 const track = allTracking.find((t) => t.ballId === r.ballId);
                 if (track) {
                   track.frames.push({
-                    frameIndex: f,
+                    frameIndex: actualFrameIndex,
                     x: r.detection.x,
                     y: r.detection.y,
                     pixelDiameter: r.detection.pixelDiameter,
@@ -355,7 +367,7 @@ export default function ProcessingScreen() {
         return;
       }
 
-      setFrames(extracted);
+      setFrames(extracted.map((e) => e.uri));
 
       // Coordinate system source of truth: detector outputs (x, y) in
       // thumbnail-pixel space, so cx/cy/f must live in that same space.
@@ -393,9 +405,13 @@ export default function ProcessingScreen() {
       }
       setStatus(statsMsg);
 
-      // PHASE 3: Drift-based stop detection
+      // PHASE 3: Per-segment analysis. The video is sliced into
+      // back-to-back 15 s windows by frameIndex; each window runs the
+      // same full sine fit + distance computation. Segment 1 acts as
+      // the deep-water reference (its amplitude = As, its period = T)
+      // and downstream depth solving uses that single T for every row.
       setPhase("computing");
-      setStatus("Analyzing drift...");
+      setStatus("Analyzing segments...");
       setProgress(85);
 
       // Pick the primary ball — the one with the most detections.
@@ -410,20 +426,30 @@ export default function ProcessingScreen() {
         return;
       }
 
-      const baselineDetections = primary.frames.filter(
-        (f) => f.frameIndex < BASELINE_FRAMES
-      );
-      if (baselineDetections.length < BASELINE_FRAMES * 0.6) {
+      // Drop trailing static detections — expo-video-thumbnails clamps
+      // past video end, so the detector sees identical phantom frames.
+      {
+        let trimEnd = primary.frames.length;
+        while (trimEnd >= 2) {
+          const a = primary.frames[trimEnd - 1];
+          const b = primary.frames[trimEnd - 2];
+          if (
+            a.x === b.x &&
+            a.y === b.y &&
+            a.pixelDiameter === b.pixelDiameter
+          ) {
+            trimEnd--;
+          } else {
+            break;
+          }
+        }
+        primary.frames = primary.frames.slice(0, trimEnd);
+      }
+      if (primary.frames.length === 0) {
         setPhase("error");
         setStatus(
           primaryBall.colorName +
-            " ball lost too often in the first " +
-            BASELINE_SEC +
-            " seconds (" +
-            baselineDetections.length +
-            "/" +
-            BASELINE_FRAMES +
-            " detections). Throw it where it stays in frame longer."
+            " ball was never seen moving. Make sure the ball is in the water."
         );
         return;
       }
@@ -459,31 +485,8 @@ export default function ProcessingScreen() {
           : a < c ? a : b < c ? c : b;
       });
 
-      // Wave period + reference amplitude — single sine fit on the
-      // baseline window using roll-corrected, smoothed y.
-      let baselineFit;
-      try {
-        baselineFit = fitSine(
-          baselineDetections.map((f, idx) => ({
-            frameIndex: f.frameIndex,
-            y: ySmoothed[idx],
-          })),
-          FPS
-        );
-      } catch (e) {
-        setPhase("error");
-        setStatus(
-          "Could not measure wave period: " +
-            (e instanceof Error ? e.message : "")
-        );
-        return;
-      }
-      const period = baselineFit.period;
-      const periodConfidence = baselineFit.confidence;
-
-      // Pixel-diameter smoothing (5-frame median) — see earlier notes;
-      // per-frame outliers from specular highlights or morphology glitches
-      // no longer flip the drift trigger or break a stable window.
+      // 5-frame median pixel-diameter smoothing — same idea, suppresses
+      // specular-highlight / morphology glitches before distance solve.
       const smoothedPixD: number[] = primary.frames.map((_, idx) => {
         const lo = Math.max(0, idx - SMOOTHING_RADIUS);
         const hi = Math.min(primary.frames.length, idx + SMOOTHING_RADIUS + 1);
@@ -492,203 +495,115 @@ export default function ProcessingScreen() {
         );
       });
 
-      // Trailing-5-frame averaged orientation — used by the per-frame
-      // drift trigger check so the camera tilt doesn't masquerade as
-      // ball motion in the post-baseline scan.
-      const smoothedPitch: number[] = primary.frames.map((_, idx) => {
-        const lo = Math.max(0, idx - SMOOTHING_RADIUS * 2);
-        const hi = idx + 1;
-        let sum = 0;
-        for (let k = lo; k < hi; k++) {
-          sum += orientationAt(
-            primary.frames[k].frameIndex * FRAME_INTERVAL_MS
-          ).pitchDown;
-        }
-        return sum / Math.max(1, hi - lo);
-      });
-
-      // Convert a frame's smoothed pixel diameter + roll-corrected y
-      // into horizontal distance, given an averaged pitchDown.
-      const horizontalDistAt = (
-        smoothedPx: number,
-        yCorr: number,
-        pitchDown: number
-      ): number => {
-        const rayPitch =
-          pitchDown + Math.atan((yCorr - cy) / focalPx);
-        return distAt(smoothedPx) * Math.cos(rayPitch);
-      };
-
-      type Stop = {
-        absoluteDistM: number;
-        pixelDiameter: number;
+      type Segment = {
+        period: number;
+        periodConf: number;
         amplitudeM: number;
+        distanceM: number;
         frameIndex: number;
       };
-      const stops: Stop[] = [];
+      const segments: Segment[] = [];
 
-      // Baseline detections are a contiguous prefix of primary.frames
-      // (frameIndex < BASELINE_FRAMES).
-      const baselineSmoothed = smoothedPixD.slice(
-        0,
-        baselineDetections.length
-      );
-      const baselineMedPixD = median(baselineSmoothed);
-      const baselineMedY = median(ySmoothed.slice(0, baselineDetections.length));
+      // Largest observed frameIndex bounds how many segments we walk;
+      // anything past that is video that didn't track at all.
+      const lastFrameIndex =
+        primary.frames.length > 0
+          ? primary.frames[primary.frames.length - 1].frameIndex
+          : -1;
+      const numSegments = Math.floor((lastFrameIndex + 1) / SEGMENT_FRAMES);
 
-      // Average roll & pitchDown over the 15 s baseline window.
-      const baselineFrameIndices = baselineDetections.map((f) => f.frameIndex);
-      const baselineAngles = avgOrientationOverFrames(baselineFrameIndices);
+      for (let s = 0; s < numSegments; s++) {
+        const lo = s * SEGMENT_FRAMES;
+        const hi = (s + 1) * SEGMENT_FRAMES;
+        const idxs: number[] = [];
+        for (let i = 0; i < primary.frames.length; i++) {
+          const fi = primary.frames[i].frameIndex;
+          if (fi >= lo && fi < hi) idxs.push(i);
+        }
+        if (idxs.length < SEGMENT_FRAMES * 0.6) continue;
 
-      const baselineRayPitch =
-        baselineAngles.pitchDown + Math.atan((baselineMedY - cy) / focalPx);
-      const baselineDist = distAt(baselineMedPixD) * Math.cos(baselineRayPitch);
-      const baselineAmpPixWorld =
-        baselineFit.amplitude / Math.max(0.0001, Math.cos(baselineAngles.pitchDown));
-      const baselineAmp = pixelToReal(
-        baselineAmpPixWorld,
-        baselineMedPixD,
-        primaryBall.diameter
-      );
-
-      stops.push({
-        absoluteDistM: baselineDist,
-        pixelDiameter: baselineMedPixD,
-        amplitudeM: baselineAmp,
-        frameIndex: baselineDetections[0].frameIndex,
-      });
-
-      // Walk post-baseline detections looking for drifts ≥ TRIGGER_DISTANCE_M
-      // (in *horizontal* distance, not line-of-sight) that settle into a
-      // STABILITY_WINDOW_SEC, <STABILITY_THRESHOLD_M stable window.
-      const postStart = primary.frames.findIndex(
-        (f) => f.frameIndex >= BASELINE_FRAMES
-      );
-      const post =
-        postStart < 0 ? [] : primary.frames.slice(postStart);
-      const smoothedPostPixD =
-        postStart < 0 ? [] : smoothedPixD.slice(postStart);
-      const yCorrPost =
-        postStart < 0 ? [] : ySmoothed.slice(postStart);
-      const smoothedPostPitch =
-        postStart < 0 ? [] : smoothedPitch.slice(postStart);
-
-      let lastAnchorDist = baselineDist;
-      let i = 0;
-      while (i < post.length) {
-        const currentDist = horizontalDistAt(
-          smoothedPostPixD[i],
-          yCorrPost[i],
-          smoothedPostPitch[i]
-        );
-        if (Math.abs(currentDist - lastAnchorDist) >= TRIGGER_DISTANCE_M) {
-          let stableStart = -1;
-          for (
-            let j = i;
-            j + STABILITY_FRAMES <= post.length;
-            j++
-          ) {
-            const winDists: number[] = [];
-            for (let k = j; k < j + STABILITY_FRAMES; k++) {
-              winDists.push(
-                horizontalDistAt(
-                  smoothedPostPixD[k],
-                  yCorrPost[k],
-                  smoothedPostPitch[k]
-                )
-              );
-            }
-            const range =
-              Math.max(...winDists) - Math.min(...winDists);
-            if (range < STABILITY_THRESHOLD_M) {
-              stableStart = j;
-              break;
-            }
-          }
-          if (stableStart < 0) break;
-          const win = post.slice(stableStart, stableStart + STABILITY_FRAMES);
-          const winYSmoothed = yCorrPost.slice(
-            stableStart,
-            stableStart + STABILITY_FRAMES
+        let fit;
+        try {
+          fit = fitSine(
+            idxs.map((i) => ({
+              frameIndex: primary.frames[i].frameIndex,
+              y: ySmoothed[i],
+            })),
+            FPS
           );
-
-          // Stop's final diameter: median of raw window (faithful to the
-          // recorded distance, independent of upstream smoothing).
-          const medPixD = median(win.map((w) => w.pixelDiameter));
-          const medY = median(winYSmoothed);
-
-          // Window-averaged roll & pitchDown — distance correction at
-          // the stop uses the 3 s averaged pitch, not any single frame.
-          const stopAngles = avgOrientationOverFrames(
-            win.map((w) => w.frameIndex)
-          );
-
-          let stopAmpPix = 0;
-          try {
-            stopAmpPix = fitSineAtFrequency(
-              win.map((w, idx) => ({
-                frameIndex: w.frameIndex,
-                y: winYSmoothed[idx],
-              })),
-              FPS,
-              baselineFit.frequency
-            ).amplitude;
-          } catch {
-            // singular fit at this short window — fall back to half range
-            stopAmpPix =
-              (Math.max(...winYSmoothed) - Math.min(...winYSmoothed)) / 2;
-          }
-          const stopAmpPixWorld =
-            stopAmpPix / Math.max(0.0001, Math.cos(stopAngles.pitchDown));
-          const stopAmp = pixelToReal(
-            stopAmpPixWorld,
-            medPixD,
-            primaryBall.diameter
-          );
-
-          const stopRayPitch =
-            stopAngles.pitchDown + Math.atan((medY - cy) / focalPx);
-          const stopDist = distAt(medPixD) * Math.cos(stopRayPitch);
-
-          stops.push({
-            absoluteDistM: stopDist,
-            pixelDiameter: medPixD,
-            amplitudeM: stopAmp,
-            frameIndex: win[0].frameIndex,
-          });
-          lastAnchorDist = stopDist;
-          i = stableStart + STABILITY_FRAMES;
+        } catch {
           continue;
         }
-        i++;
+
+        const medPixD = median(idxs.map((i) => smoothedPixD[i]));
+        const medY = median(idxs.map((i) => ySmoothed[i]));
+        const angles = avgOrientationOverFrames(
+          idxs.map((i) => primary.frames[i].frameIndex)
+        );
+
+        const ampPixWorld =
+          fit.amplitude / Math.max(0.0001, Math.cos(angles.pitchDown));
+        const amplitudeM = pixelToReal(
+          ampPixWorld,
+          medPixD,
+          primaryBall.diameter
+        );
+
+        const rayPitch = angles.pitchDown + Math.atan((medY - cy) / focalPx);
+        const distanceM = distAt(medPixD) * Math.cos(rayPitch);
+
+        segments.push({
+          period: fit.period,
+          periodConf: fit.confidence,
+          amplitudeM,
+          distanceM,
+          frameIndex: primary.frames[idxs[0]].frameIndex,
+        });
+      }
+
+      if (segments.length === 0) {
+        setPhase("error");
+        setStatus(
+          primaryBall.colorName +
+            " ball not seen often enough in any 15 s window. Try a longer or clearer recording."
+        );
+        return;
       }
 
       setProgress(95);
 
-      // Distances reported relative to the start of shoaling
-      // (baseline = 0; positive = drifted toward shore).
-      const points = stops.map((s) => ({
-        distance:
-          Math.round((baselineDist - s.absoluteDistM) * 10) / 10,
+      // Segment 1 is the deep-water reference: T and As come from it,
+      // and shoaling distances are reported relative to its anchor.
+      const period = segments[0].period;
+      const periodConfidence = segments[0].periodConf;
+      const refAmp = segments[0].amplitudeM;
+      const anchorDist = segments[0].distanceM;
+
+      const points = segments.map((s) => ({
+        distance: Math.round((anchorDist - s.distanceM) * 10) / 10,
         amplitude: s.amplitudeM,
       }));
-      const refAmp = stops[0].amplitudeM;
 
       let summary =
-        "Period: " +
+        "15 s segments: " + segments.length + "\n" +
+        "Reference (seg 1): T=" +
         period.toFixed(2) +
-        "s (conf " +
+        "s · A=" +
+        (refAmp * 100).toFixed(1) +
+        "cm (conf " +
         (periodConfidence * 100).toFixed(0) +
-        "%)\n";
-      summary += "Ref amp (d=0): " + (refAmp * 100).toFixed(1) + "cm\n";
-      summary += "Stops detected: " + stops.length + "\n";
-      for (let si = 0; si < stops.length; si++) {
+        "%)";
+      for (let si = 1; si < segments.length; si++) {
         summary +=
-          "\nd=" +
+          "\nSeg " +
+          (si + 1) +
+          ": T=" +
+          segments[si].period.toFixed(2) +
+          "s · A=" +
+          (segments[si].amplitudeM * 100).toFixed(1) +
+          "cm · Δd=" +
           points[si].distance +
-          "m: A=" +
-          (stops[si].amplitudeM * 100).toFixed(1) +
-          "cm";
+          "m";
       }
       setResultSummary(summary);
 
@@ -696,9 +611,9 @@ export default function ProcessingScreen() {
       setPhase("done");
       setStatus(
         "Done — " +
-          stops.length +
-          " depth point" +
-          (stops.length === 1 ? "" : "s")
+          segments.length +
+          " segment" +
+          (segments.length === 1 ? "" : "s")
       );
 
       setTimeout(() => {

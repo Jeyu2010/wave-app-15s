@@ -22,7 +22,6 @@ import {
 } from "../lib/visionEngine";
 import {
   fitSine,
-  fitSineAtFrequency,
   pixelToReal,
 } from "../lib/signalAnalysis";
 import {
@@ -45,16 +44,9 @@ const ZERO_ORIENTATION: Orientation = { roll: 0, pitchDown: 0 };
 const FRAME_INTERVAL_MS = 200;
 const MAX_FRAMES = 1500;
 const FPS = 1000 / FRAME_INTERVAL_MS;
-const BASELINE_SEC = 15;
-const BASELINE_FRAMES = BASELINE_SEC * FPS;
-const TRIGGER_DISTANCE_M = 1.0;
-// 1.5 s verify window for the YOLO pipeline (vs 3 s in the color
-// pipeline). YOLO is steadier per-frame, so a shorter window still
-// gives a clean stop while letting more drifts complete before video end.
-const STABILITY_WINDOW_SEC = 1.5;
-const STABILITY_FRAMES = Math.round(STABILITY_WINDOW_SEC * FPS);
+const SEGMENT_SEC = 15;
+const SEGMENT_FRAMES = SEGMENT_SEC * FPS;
 const SMOOTHING_RADIUS = 2;
-const STABILITY_THRESHOLD_M = 0.3;
 
 const YOLO_INPUT = 640;
 const YOLO_CONF_THRESHOLD = 0.25;
@@ -253,9 +245,24 @@ export default function ProcessingYoloScreen() {
       setPhase("tracking");
       setStatus("Extracting & tracking frames...");
 
+      // Cap extraction to the actual recorded length when known —
+      // expo-video-thumbnails clamps past video end instead of failing,
+      // so without this we'd spend minutes extracting phantom duplicates.
+      const videoDurationMsRaw = params.videoDurationMs as string | undefined;
+      const videoDurationMs = videoDurationMsRaw
+        ? parseFloat(videoDurationMsRaw)
+        : NaN;
+      const effectiveMaxFrames =
+        isFinite(videoDurationMs) && videoDurationMs > 0
+          ? Math.min(MAX_FRAMES, Math.ceil(videoDurationMs / FRAME_INTERVAL_MS))
+          : MAX_FRAMES;
+
       let imageWidth = 0;
       let imageHeight = 0;
-      const extracted: string[] = [];
+      // `frameIndex` is the original time-grid position (idx * 200 ms),
+      // preserved across extraction failures so motion-correction lookups
+      // and segment boundaries don't skew when individual thumbnails fail.
+      const extracted: { uri: string; frameIndex: number }[] = [];
       let extractionDone = false;
 
       let frameWaiters: (() => void)[] = [];
@@ -276,12 +283,12 @@ export default function ProcessingYoloScreen() {
         const MAX_LOOKAHEAD = 30;
         let consecutiveFails = 0;
         let stop = false;
-        for (let base = 0; base < MAX_FRAMES && !stop; base += CONCURRENCY) {
+        for (let base = 0; base < effectiveMaxFrames && !stop; base += CONCURRENCY) {
           while (extracted.length - trackedCount > MAX_LOOKAHEAD) {
             await new Promise((r) => setTimeout(r, 50));
           }
           const indices: number[] = [];
-          for (let k = 0; k < CONCURRENCY && base + k < MAX_FRAMES; k++) {
+          for (let k = 0; k < CONCURRENCY && base + k < effectiveMaxFrames; k++) {
             indices.push(base + k);
           }
           const results = await Promise.all(
@@ -296,10 +303,12 @@ export default function ProcessingYoloScreen() {
               }
             })
           );
-          for (const r of results) {
+          for (let i = 0; i < results.length; i++) {
+            const r = results[i];
+            const originalIdx = indices[i];
             if (r) {
               consecutiveFails = 0;
-              extracted.push(r.uri);
+              extracted.push({ uri: r.uri, frameIndex: originalIdx });
               if (imageWidth === 0 && r.width) {
                 imageWidth = r.width;
                 imageHeight = r.height ?? 0;
@@ -416,7 +425,7 @@ export default function ProcessingYoloScreen() {
           }
           if (f >= extracted.length) break;
 
-          const uri = extracted[f];
+          const { uri, frameIndex: actualFrameIndex } = extracted[f];
           try {
             // 1. Decode + letterbox in WebView, get the RGB tensor back.
             const tensor = await loadAndExtractTensor(
@@ -458,7 +467,7 @@ export default function ProcessingYoloScreen() {
               );
               if (refined) {
                 allTracking[0].frames.push({
-                  frameIndex: f,
+                  frameIndex: actualFrameIndex,
                   x: refined.x,
                   y: refined.y,
                   pixelDiameter: refined.pixelDiameter,
@@ -501,7 +510,7 @@ export default function ProcessingYoloScreen() {
         return;
       }
 
-      setFrames(extracted);
+      setFrames(extracted.map((e) => e.uri));
 
       const cx = imageWidth > 0 ? imageWidth / 2 : 0;
       const cy = imageHeight > 0 ? imageHeight / 2 : 0;
@@ -524,29 +533,42 @@ export default function ProcessingYoloScreen() {
         return;
       }
 
-      // PHASE 3: Drift-based stop detection (verbatim from processing.tsx,
-      // with STABILITY_FRAMES already adjusted for the 1.5 s window).
-      setPhase("computing");
-      setStatus("Analyzing drift...");
-      setProgress(85);
-
-      const baselineDetections = primary.frames.filter(
-        (f) => f.frameIndex < BASELINE_FRAMES
-      );
-      if (baselineDetections.length < BASELINE_FRAMES * 0.6) {
+      // Drop trailing static detections — expo-video-thumbnails clamps
+      // past video end, so the detector sees identical phantom frames.
+      {
+        let trimEnd = primary.frames.length;
+        while (trimEnd >= 2) {
+          const a = primary.frames[trimEnd - 1];
+          const b = primary.frames[trimEnd - 2];
+          if (
+            a.x === b.x &&
+            a.y === b.y &&
+            a.pixelDiameter === b.pixelDiameter
+          ) {
+            trimEnd--;
+          } else {
+            break;
+          }
+        }
+        primary.frames = primary.frames.slice(0, trimEnd);
+      }
+      if (primary.frames.length === 0) {
         setPhase("error");
         setStatus(
           primaryBall.colorName +
-            " ball not seen often enough in the first " +
-            BASELINE_SEC +
-            " seconds (" +
-            baselineDetections.length +
-            "/" +
-            BASELINE_FRAMES +
-            " detections). Throw it where it stays in frame longer."
+            " ball was never seen moving. Make sure the ball is in the water."
         );
         return;
       }
+
+      // PHASE 3: Per-segment analysis. Identical to the color path —
+      // the video is sliced into back-to-back 15 s windows by frameIndex
+      // and each window runs the same full sine fit + distance solve.
+      // Segment 1 supplies the reference (T, As, anchor distance) used
+      // for every depth row downstream.
+      setPhase("computing");
+      setStatus("Analyzing segments...");
+      setProgress(85);
 
       const median = (xs: number[]): number => {
         const s = [...xs].sort((a, b) => a - b);
@@ -581,202 +603,117 @@ export default function ProcessingYoloScreen() {
           : b;
       });
 
-      let baselineFit;
-      try {
-        baselineFit = fitSine(
-          baselineDetections.map((f, idx) => ({
-            frameIndex: f.frameIndex,
-            y: ySmoothed[idx],
-          })),
-          FPS
-        );
-      } catch (e) {
-        setPhase("error");
-        setStatus(
-          "Could not measure wave period: " +
-            (e instanceof Error ? e.message : "")
-        );
-        return;
-      }
-      const period = baselineFit.period;
-      const periodConfidence = baselineFit.confidence;
-
       const smoothedPixD: number[] = primary.frames.map((_, idx) => {
         const lo = Math.max(0, idx - SMOOTHING_RADIUS);
         const hi = Math.min(primary.frames.length, idx + SMOOTHING_RADIUS + 1);
         return median(primary.frames.slice(lo, hi).map((f) => f.pixelDiameter));
       });
 
-      const smoothedPitch: number[] = primary.frames.map((_, idx) => {
-        const lo = Math.max(0, idx - SMOOTHING_RADIUS * 2);
-        const hi = idx + 1;
-        let sum = 0;
-        for (let k = lo; k < hi; k++) {
-          sum += orientationAt(
-            primary.frames[k].frameIndex * FRAME_INTERVAL_MS
-          ).pitchDown;
-        }
-        return sum / Math.max(1, hi - lo);
-      });
-
-      const horizontalDistAt = (
-        smoothedPx: number,
-        yCorr: number,
-        pitchDown: number
-      ): number => {
-        const rayPitch = pitchDown + Math.atan((yCorr - cy) / focalPx);
-        return distAt(smoothedPx) * Math.cos(rayPitch);
-      };
-
-      type Stop = {
-        absoluteDistM: number;
-        pixelDiameter: number;
+      type Segment = {
+        period: number;
+        periodConf: number;
         amplitudeM: number;
+        distanceM: number;
         frameIndex: number;
       };
-      const stops: Stop[] = [];
+      const segments: Segment[] = [];
 
-      const baselineSmoothed = smoothedPixD.slice(0, baselineDetections.length);
-      const baselineMedPixD = median(baselineSmoothed);
-      const baselineMedY = median(
-        ySmoothed.slice(0, baselineDetections.length)
-      );
+      const lastFrameIndex =
+        primary.frames.length > 0
+          ? primary.frames[primary.frames.length - 1].frameIndex
+          : -1;
+      const numSegments = Math.floor((lastFrameIndex + 1) / SEGMENT_FRAMES);
 
-      const baselineFrameIndices = baselineDetections.map((f) => f.frameIndex);
-      const baselineAngles = avgOrientationOverFrames(baselineFrameIndices);
+      for (let s = 0; s < numSegments; s++) {
+        const lo = s * SEGMENT_FRAMES;
+        const hi = (s + 1) * SEGMENT_FRAMES;
+        const idxs: number[] = [];
+        for (let i = 0; i < primary.frames.length; i++) {
+          const fi = primary.frames[i].frameIndex;
+          if (fi >= lo && fi < hi) idxs.push(i);
+        }
+        if (idxs.length < SEGMENT_FRAMES * 0.6) continue;
 
-      const baselineRayPitch =
-        baselineAngles.pitchDown + Math.atan((baselineMedY - cy) / focalPx);
-      const baselineDist = distAt(baselineMedPixD) * Math.cos(baselineRayPitch);
-      const baselineAmpPixWorld =
-        baselineFit.amplitude /
-        Math.max(0.0001, Math.cos(baselineAngles.pitchDown));
-      const baselineAmp = pixelToReal(
-        baselineAmpPixWorld,
-        baselineMedPixD,
-        primaryBall.diameter
-      );
-
-      stops.push({
-        absoluteDistM: baselineDist,
-        pixelDiameter: baselineMedPixD,
-        amplitudeM: baselineAmp,
-        frameIndex: baselineDetections[0].frameIndex,
-      });
-
-      const postStart = primary.frames.findIndex(
-        (f) => f.frameIndex >= BASELINE_FRAMES
-      );
-      const post = postStart < 0 ? [] : primary.frames.slice(postStart);
-      const smoothedPostPixD =
-        postStart < 0 ? [] : smoothedPixD.slice(postStart);
-      const yCorrPost = postStart < 0 ? [] : ySmoothed.slice(postStart);
-      const smoothedPostPitch =
-        postStart < 0 ? [] : smoothedPitch.slice(postStart);
-
-      let lastAnchorDist = baselineDist;
-      let i = 0;
-      while (i < post.length) {
-        const currentDist = horizontalDistAt(
-          smoothedPostPixD[i],
-          yCorrPost[i],
-          smoothedPostPitch[i]
-        );
-        if (Math.abs(currentDist - lastAnchorDist) >= TRIGGER_DISTANCE_M) {
-          let stableStart = -1;
-          for (let j = i; j + STABILITY_FRAMES <= post.length; j++) {
-            const winDists: number[] = [];
-            for (let k = j; k < j + STABILITY_FRAMES; k++) {
-              winDists.push(
-                horizontalDistAt(
-                  smoothedPostPixD[k],
-                  yCorrPost[k],
-                  smoothedPostPitch[k]
-                )
-              );
-            }
-            const range = Math.max(...winDists) - Math.min(...winDists);
-            if (range < STABILITY_THRESHOLD_M) {
-              stableStart = j;
-              break;
-            }
-          }
-          if (stableStart < 0) break;
-          const win = post.slice(stableStart, stableStart + STABILITY_FRAMES);
-          const winYSmoothed = yCorrPost.slice(
-            stableStart,
-            stableStart + STABILITY_FRAMES
+        let fit;
+        try {
+          fit = fitSine(
+            idxs.map((i) => ({
+              frameIndex: primary.frames[i].frameIndex,
+              y: ySmoothed[i],
+            })),
+            FPS
           );
-
-          const medPixD = median(win.map((w) => w.pixelDiameter));
-          const medY = median(winYSmoothed);
-
-          const stopAngles = avgOrientationOverFrames(
-            win.map((w) => w.frameIndex)
-          );
-
-          let stopAmpPix = 0;
-          try {
-            stopAmpPix = fitSineAtFrequency(
-              win.map((w, idx) => ({
-                frameIndex: w.frameIndex,
-                y: winYSmoothed[idx],
-              })),
-              FPS,
-              baselineFit.frequency
-            ).amplitude;
-          } catch {
-            stopAmpPix =
-              (Math.max(...winYSmoothed) - Math.min(...winYSmoothed)) / 2;
-          }
-          const stopAmpPixWorld =
-            stopAmpPix / Math.max(0.0001, Math.cos(stopAngles.pitchDown));
-          const stopAmp = pixelToReal(
-            stopAmpPixWorld,
-            medPixD,
-            primaryBall.diameter
-          );
-
-          const stopRayPitch =
-            stopAngles.pitchDown + Math.atan((medY - cy) / focalPx);
-          const stopDist = distAt(medPixD) * Math.cos(stopRayPitch);
-
-          stops.push({
-            absoluteDistM: stopDist,
-            pixelDiameter: medPixD,
-            amplitudeM: stopAmp,
-            frameIndex: win[0].frameIndex,
-          });
-          lastAnchorDist = stopDist;
-          i = stableStart + STABILITY_FRAMES;
+        } catch {
           continue;
         }
-        i++;
+
+        const medPixD = median(idxs.map((i) => smoothedPixD[i]));
+        const medY = median(idxs.map((i) => ySmoothed[i]));
+        const angles = avgOrientationOverFrames(
+          idxs.map((i) => primary.frames[i].frameIndex)
+        );
+
+        const ampPixWorld =
+          fit.amplitude / Math.max(0.0001, Math.cos(angles.pitchDown));
+        const amplitudeM = pixelToReal(
+          ampPixWorld,
+          medPixD,
+          primaryBall.diameter
+        );
+
+        const rayPitch = angles.pitchDown + Math.atan((medY - cy) / focalPx);
+        const distanceM = distAt(medPixD) * Math.cos(rayPitch);
+
+        segments.push({
+          period: fit.period,
+          periodConf: fit.confidence,
+          amplitudeM,
+          distanceM,
+          frameIndex: primary.frames[idxs[0]].frameIndex,
+        });
+      }
+
+      if (segments.length === 0) {
+        setPhase("error");
+        setStatus(
+          primaryBall.colorName +
+            " ball not seen often enough in any 15 s window. Try a longer or clearer recording."
+        );
+        return;
       }
 
       setProgress(95);
 
-      const points = stops.map((s) => ({
-        distance: Math.round((baselineDist - s.absoluteDistM) * 10) / 10,
+      const period = segments[0].period;
+      const periodConfidence = segments[0].periodConf;
+      const refAmp = segments[0].amplitudeM;
+      const anchorDist = segments[0].distanceM;
+
+      const points = segments.map((s) => ({
+        distance: Math.round((anchorDist - s.distanceM) * 10) / 10,
         amplitude: s.amplitudeM,
       }));
-      const refAmp = stops[0].amplitudeM;
 
       let summary =
-        "Period: " +
+        "15 s segments: " + segments.length + "\n" +
+        "Reference (seg 1): T=" +
         period.toFixed(2) +
-        "s (conf " +
+        "s · A=" +
+        (refAmp * 100).toFixed(1) +
+        "cm (conf " +
         (periodConfidence * 100).toFixed(0) +
-        "%)\n";
-      summary += "Ref amp (d=0): " + (refAmp * 100).toFixed(1) + "cm\n";
-      summary += "Stops detected: " + stops.length + "\n";
-      for (let si = 0; si < stops.length; si++) {
+        "%)";
+      for (let si = 1; si < segments.length; si++) {
         summary +=
-          "\nd=" +
+          "\nSeg " +
+          (si + 1) +
+          ": T=" +
+          segments[si].period.toFixed(2) +
+          "s · A=" +
+          (segments[si].amplitudeM * 100).toFixed(1) +
+          "cm · Δd=" +
           points[si].distance +
-          "m: A=" +
-          (stops[si].amplitudeM * 100).toFixed(1) +
-          "cm";
+          "m";
       }
       setResultSummary(summary);
 
@@ -784,9 +721,9 @@ export default function ProcessingYoloScreen() {
       setPhase("done");
       setStatus(
         "Done — " +
-          stops.length +
-          " depth point" +
-          (stops.length === 1 ? "" : "s")
+          segments.length +
+          " segment" +
+          (segments.length === 1 ? "" : "s")
       );
 
       setTimeout(() => {

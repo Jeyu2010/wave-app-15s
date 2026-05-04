@@ -39,6 +39,26 @@ export default function Record2Screen() {
   const registeredBalls = params.registeredBalls as string | undefined;
   const hasBalls = !!registeredBalls;
 
+  const [elapsedSec, setElapsedSec] = useState(0);
+
+  useEffect(() => {
+    if (!isRecording) {
+      setElapsedSec(0);
+      return;
+    }
+    const start = Date.now();
+    setElapsedSec(0);
+    const id = setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - start) / 1000));
+    }, 250);
+    return () => clearInterval(id);
+  }, [isRecording]);
+
+  const elapsedLabel =
+    Math.floor(elapsedSec / 60) +
+    ":" +
+    String(elapsedSec % 60).padStart(2, "0");
+
   useEffect(() => {
     let cancelled = false;
     DeviceMotion.isAvailableAsync()
@@ -97,7 +117,20 @@ export default function Record2Screen() {
     });
 
     if (!result.canceled && result.assets[0]) {
-      goToProcessing(result.assets[0].uri);
+      const asset = result.assets[0];
+      // Some older Expo SDK / platform builds returned seconds for video
+      // asset.duration. Anything < 1000 cannot be a usable recording in
+      // ms (< 1 s), so we treat it as seconds.
+      let durationMs: number | undefined;
+      if (
+        asset.duration != null &&
+        isFinite(asset.duration) &&
+        asset.duration > 0
+      ) {
+        durationMs =
+          asset.duration < 1000 ? asset.duration * 1000 : asset.duration;
+      }
+      goToProcessing(asset.uri, undefined, durationMs);
     }
   }
 
@@ -111,13 +144,15 @@ export default function Record2Screen() {
       setIsRecording(true);
       const useSensors = sensorsAvailable === true;
       if (useSensors) startMotionCapture();
+      const recordStart = Date.now();
       try {
         const video = await cameraRef.current.recordAsync();
+        const videoDurationMs = Date.now() - recordStart;
         const motionUri = useSensors
           ? await stopMotionCaptureAndPersist()
           : undefined;
         if (video?.uri) {
-          goToProcessing(video.uri, motionUri);
+          goToProcessing(video.uri, motionUri, videoDurationMs);
         }
       } catch (e) {
         if (useSensors) {
@@ -131,7 +166,11 @@ export default function Record2Screen() {
     }
   }
 
-  function goToProcessing(videoUri: string, motionUri?: string) {
+  function goToProcessing(
+    videoUri: string,
+    motionUri?: string,
+    videoDurationMs?: number
+  ) {
     if (!hasBalls) {
       Alert.alert(
         "Register a ball first",
@@ -145,6 +184,9 @@ export default function Record2Screen() {
       registeredBalls: registeredBalls!,
     };
     if (motionUri) navParams.motionUri = motionUri;
+    if (videoDurationMs !== undefined && videoDurationMs > 0) {
+      navParams.videoDurationMs = String(Math.round(videoDurationMs));
+    }
 
     (router as any).push({
       pathname: "/processing-yolo",
@@ -257,7 +299,12 @@ export default function Record2Screen() {
           </Pressable>
 
           <View style={styles.sideBtn}>
-            {isRecording && <Text style={styles.recDot}>● REC</Text>}
+            {isRecording && (
+              <>
+                <Text style={styles.recDot}>● REC</Text>
+                <Text style={styles.recTime}>{elapsedLabel}</Text>
+              </>
+            )}
           </View>
         </View>
       </View>
@@ -348,6 +395,13 @@ const styles = StyleSheet.create({
     backgroundColor: "#e24b4a",
   },
   recDot: { color: "#e24b4a", fontSize: 13, fontWeight: "700" },
+  recTime: {
+    color: "#fff",
+    fontSize: 13,
+    fontWeight: "600",
+    marginTop: 2,
+    fontVariant: ["tabular-nums"],
+  },
   permText: {
     color: "#c8d6e5",
     fontSize: 16,

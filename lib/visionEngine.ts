@@ -742,7 +742,7 @@ export async function resetTracking(
 // Decodes a base64 string into a Uint8Array. atob → 8-bit binary
 // string → byte buffer. Faster than fetch/blob for known-base64 inputs.
 function base64ToUint8(b64: string): Uint8Array {
-  const binary = global.atob ? global.atob(b64) : (Buffer as any).from(b64, "base64").toString("binary");
+  const binary = atob(b64);
   const out = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
   return out;
