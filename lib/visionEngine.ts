@@ -210,15 +210,20 @@ function findBlobs(mask, w, h, minSize) {
         const circularity = count / (Math.PI * (bw/2) * (bh/2));
         const aspectRatio = Math.min(bw, bh) / Math.max(bw, bh);
 
+        // Subpixel centroid — float mean of mask pixels, no rounding.
+        // Subpixel diameter from area equivalence: a uniform disk of
+        // pixel-area A has effective diameter 2*sqrt(A/π). Replaces the
+        // integer-quantized (bw+bh)/2, which stair-steps distance and
+        // amplitude estimates by 1 px regardless of the true ball size.
         blobs.push({
-          cx: Math.round(sumX / count),
-          cy: Math.round(sumY / count),
+          cx: sumX / count,
+          cy: sumY / count,
           width: bw,
           height: bh,
           area: count,
           circularity: circularity,
           aspectRatio: aspectRatio,
-          diameter: (bw + bh) / 2
+          diameter: 2 * Math.sqrt(count / Math.PI)
         });
       }
     }

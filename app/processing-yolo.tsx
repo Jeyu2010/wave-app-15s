@@ -122,23 +122,26 @@ export default function ProcessingYoloScreen() {
         );
         return;
       }
+      const modelAsset = require("../assets/yolov8n_float32.tflite");
+      let m;
       try {
-        const m = await fastTflite.loadTensorflowModel(
-          require("../assets/yolov8n_float32.tflite"),
-          // CoreML on iOS — falls back to CPU automatically if unavailable.
-          ["core-ml"]
-        );
-        if (cancelled) return;
-        modelRef.current = m;
-        setModelReady(true);
-      } catch (e) {
-        if (cancelled) return;
-        setPhase("error");
-        setStatus(
-          "Failed to load YOLO model: " +
-            (e instanceof Error ? e.message : "unknown error")
-        );
+        m = await fastTflite.loadTensorflowModel(modelAsset, ["core-ml"]);
+      } catch {
+        try {
+          m = await fastTflite.loadTensorflowModel(modelAsset, []);
+        } catch (e) {
+          if (cancelled) return;
+          setPhase("error");
+          setStatus(
+            "Failed to load YOLO model: " +
+              (e instanceof Error ? e.message : "unknown error")
+          );
+          return;
+        }
       }
+      if (cancelled) return;
+      modelRef.current = m;
+      setModelReady(true);
     })();
     return () => {
       cancelled = true;
@@ -346,6 +349,10 @@ export default function ProcessingYoloScreen() {
         const numClasses = 80;
         const candidates: Bbox[] = [];
 
+        const topByClass: { score: number; anchor: number }[] = new Array(numClasses)
+          .fill(null)
+          .map(() => ({ score: 0, anchor: -1 }));
+
         for (let a = 0; a < numAnchors; a++) {
           // Find the max class score for this anchor.
           let bestCls = -1;
@@ -355,6 +362,9 @@ export default function ProcessingYoloScreen() {
             if (v > bestScore) {
               bestScore = v;
               bestCls = c;
+            }
+            if (v > topByClass[c].score) {
+              topByClass[c] = { score: v, anchor: a };
             }
           }
           if (bestCls !== COCO_SPORTS_BALL) continue;
@@ -386,6 +396,19 @@ export default function ProcessingYoloScreen() {
             score: bestScore,
           });
         }
+
+        const top5 = topByClass
+          .map((t, c) => ({ c, score: t.score }))
+          .sort((a, b) => b.score - a.score)
+          .slice(0, 5);
+        console.log(
+          "[YOLO debug] top5 classes:",
+          top5.map((t) => `cls=${t.c} score=${t.score.toFixed(3)}`).join(", "),
+          "| sports-ball score:",
+          topByClass[COCO_SPORTS_BALL].score.toFixed(3),
+          "| candidates:",
+          candidates.length
+        );
 
         // Greedy NMS.
         candidates.sort((a, b) => b.score - a.score);

@@ -37,12 +37,12 @@ type MotionSample = {
 type Orientation = { roll: number; pitchDown: number };
 const ZERO_ORIENTATION: Orientation = { roll: 0, pitchDown: 0 };
 
-const FRAME_INTERVAL_MS = 200;
-const MAX_FRAMES = 1500;
+const FRAME_INTERVAL_MS = 100;
+const MAX_FRAMES = 3000;
 const FPS = 1000 / FRAME_INTERVAL_MS;
 const SEGMENT_SEC = 15;
 const SEGMENT_FRAMES = SEGMENT_SEC * FPS;
-const SMOOTHING_RADIUS = 2;
+const SMOOTHING_RADIUS = 4;
 
 type BallInfo = {
   id: number;
@@ -454,6 +454,23 @@ export default function ProcessingScreen() {
         return;
       }
 
+      // Drop low-confidence detections before any analysis. The detector's
+      // confidence (visionEngine.ts: circularity × aspectRatio × min(area/100, 1))
+      // floors at 0.3 for fallback frames, so 0.4 cuts obvious junk while
+      // still leaving most real detections intact.
+      const MIN_CONFIDENCE = 0.4;
+      primary.frames = primary.frames.filter(
+        (f) => f.confidence >= MIN_CONFIDENCE
+      );
+      if (primary.frames.length === 0) {
+        setPhase("error");
+        setStatus(
+          primaryBall.colorName +
+            " ball detections were too low-confidence. Try better lighting or a clearer ball color."
+        );
+        return;
+      }
+
       const median = (xs: number[]): number => {
         const s = [...xs].sort((a, b) => a - b);
         return s.length % 2 === 1
@@ -474,15 +491,17 @@ export default function ProcessingScreen() {
         return -dx * Math.sin(o.roll) + dy * Math.cos(o.roll) + cy;
       });
 
-      // 3-frame centered median on yCorrected — kills single-frame
-      // tracker glitches before they leak into the sine fit.
+      // 5-frame centered median on yCorrected — kills single-frame
+      // tracker glitches before they leak into the sine fit. At 10 FPS
+      // a 5-frame window is ~500 ms, narrow vs. typical 2–3 s wave periods.
+      const yMedian = (xs: number[]): number => {
+        const s = [...xs].sort((a, b) => a - b);
+        return s[Math.floor(s.length / 2)];
+      };
       const ySmoothed: number[] = yCorrected.map((_, idx) => {
-        const a = yCorrected[Math.max(0, idx - 1)];
-        const b = yCorrected[idx];
-        const c = yCorrected[Math.min(yCorrected.length - 1, idx + 1)];
-        return a < b
-          ? b < c ? b : a < c ? c : a
-          : a < c ? a : b < c ? c : b;
+        const lo = Math.max(0, idx - 2);
+        const hi = Math.min(yCorrected.length, idx + 3);
+        return yMedian(yCorrected.slice(lo, hi));
       });
 
       // 5-frame median pixel-diameter smoothing — same idea, suppresses
@@ -522,10 +541,24 @@ export default function ProcessingScreen() {
         }
         if (idxs.length < SEGMENT_FRAMES * 0.6) continue;
 
+        // MAD-based outlier reject on pixel diameter: kill splash /
+        // partial-occlusion frames before they bias either distance
+        // (medPixD) or amplitude (fit residuals). 1.4826 × 2.5 ≈ 3.7σ
+        // equivalent for normal-distributed noise; floor MAD at 0.5 px
+        // to avoid over-pruning when the segment is genuinely tight.
+        const segPixD = idxs.map((i) => smoothedPixD[i]);
+        const medSeg = median(segPixD);
+        const mad = median(segPixD.map((v) => Math.abs(v - medSeg)));
+        const cut = Math.max(0.5, 1.4826 * 2.5 * mad);
+        const filteredIdxs = idxs.filter(
+          (i) => Math.abs(smoothedPixD[i] - medSeg) <= cut
+        );
+        if (filteredIdxs.length < SEGMENT_FRAMES * 0.6) continue;
+
         let fit;
         try {
           fit = fitSine(
-            idxs.map((i) => ({
+            filteredIdxs.map((i) => ({
               frameIndex: primary.frames[i].frameIndex,
               y: ySmoothed[i],
             })),
@@ -535,10 +568,10 @@ export default function ProcessingScreen() {
           continue;
         }
 
-        const medPixD = median(idxs.map((i) => smoothedPixD[i]));
-        const medY = median(idxs.map((i) => ySmoothed[i]));
+        const medPixD = median(filteredIdxs.map((i) => smoothedPixD[i]));
+        const medY = median(filteredIdxs.map((i) => ySmoothed[i]));
         const angles = avgOrientationOverFrames(
-          idxs.map((i) => primary.frames[i].frameIndex)
+          filteredIdxs.map((i) => primary.frames[i].frameIndex)
         );
 
         const ampPixWorld =
@@ -557,7 +590,7 @@ export default function ProcessingScreen() {
           periodConf: fit.confidence,
           amplitudeM,
           distanceM,
-          frameIndex: primary.frames[idxs[0]].frameIndex,
+          frameIndex: primary.frames[filteredIdxs[0]].frameIndex,
         });
       }
 
