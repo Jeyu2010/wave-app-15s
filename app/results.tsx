@@ -11,9 +11,12 @@ export default function ResultsScreen() {
   const TconfRaw = params.Tconf as string | undefined;
   const Tconf =
     TconfRaw !== undefined ? parseFloat(TconfRaw) : NaN;
-  const points: { distance: number; amplitude: number }[] = JSON.parse(
-    params.points as string
-  );
+  const points: {
+    distance: number;
+    amplitude: number;
+    period?: number;
+    periodConf?: number;
+  }[] = JSON.parse(params.points as string);
 
   const confBadge = !isNaN(Tconf)
     ? Tconf >= 0.7
@@ -23,13 +26,14 @@ export default function ResultsScreen() {
       : { label: "low",  color: "#e24b4a" }
     : null;
 
-  // Compute depths
+  // Compute depths — each segment uses its own fitted period.
   const results = points
     .map((pt) => {
+      const tForSeg = pt.period ?? T;
       try {
         const branch = pt.amplitude < As ? "deep" : "shallow";
         const depth = computeDepth(
-          T,
+          tForSeg,
           As,
           pt.amplitude,
           branch as "shallow" | "deep"
@@ -37,12 +41,14 @@ export default function ResultsScreen() {
         return {
           distance: pt.distance,
           amplitude: pt.amplitude,
+          period: tForSeg,
           depth: Math.round(depth * 100) / 100,
         };
       } catch {
         return {
           distance: pt.distance,
           amplitude: pt.amplitude,
+          period: tForSeg,
           depth: NaN,
         };
       }
@@ -85,6 +91,7 @@ export default function ResultsScreen() {
       <View style={styles.table}>
         <View style={styles.headerRow}>
           <Text style={[styles.headerCell, { flex: 1 }]}>Dist (m)</Text>
+          <Text style={[styles.headerCell, { flex: 0.9 }]}>T (s)</Text>
           <Text style={[styles.headerCell, { flex: 1 }]}>A_t (m)</Text>
           <Text style={[styles.headerCell, { flex: 1 }]}>A_t/A_s</Text>
           <Text style={[styles.headerCell, { flex: 1.2 }]}>Depth (m)</Text>
@@ -99,6 +106,9 @@ export default function ResultsScreen() {
           >
             <Text style={[styles.dataCell, { flex: 1 }]}>
               {r.distance}
+            </Text>
+            <Text style={[styles.dataCell, { flex: 0.9 }]}>
+              {r.period.toFixed(2)}
             </Text>
             <Text style={[styles.dataCell, { flex: 1 }]}>
               {r.amplitude}

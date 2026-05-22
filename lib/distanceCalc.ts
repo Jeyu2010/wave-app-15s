@@ -1,64 +1,74 @@
+import { lookupCamera } from "./iphoneCameraTable";
+
+// expo-device is a native module; older dev-client builds may not have
+// it compiled in. Defer the require so a missing native module degrades
+// to "no device lookup" instead of crashing the screen on import.
+function getDeviceModelId(): string | null {
+  try {
+    const Device = require("expo-device");
+    return Device?.modelId ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Calculate distance from camera to an object of known size
  *
  * distance = (focalLengthPx * realDiameter) / pixelDiameter
- *
- * @param focalLengthPx - camera focal length in pixels
- * @param realDiameter  - actual ball diameter in meters
- * @param pixelDiameter - ball diameter in pixels in the frame
- * @returns distance in meters
  */
 export function computeDistance(
-    focalLengthPx: number,
-    realDiameter: number,
-    pixelDiameter: number
-  ): number {
-    if (pixelDiameter <= 0) return Infinity;
-    return (focalLengthPx * realDiameter) / pixelDiameter;
+  focalLengthPx: number,
+  realDiameter: number,
+  pixelDiameter: number
+): number {
+  if (pixelDiameter <= 0) return Infinity;
+  return (focalLengthPx * realDiameter) / pixelDiameter;
+}
+
+/**
+ * Last-resort fallback focal length. Kept exported for backwards
+ * compatibility with callers that haven't migrated to getFocalLengthPx.
+ * Assumes iPhone main 1x and that f_px ≈ imageWidth (true only when the
+ * physical focal length equals the sensor width).
+ */
+export const DEFAULT_FOCAL_LENGTH_PX = 1920;
+
+export type FocalLengthResult = {
+  focalPx: number;
+  source: "device" | "default";
+};
+
+/**
+ * Resolve focal length in pixels for the captured video, trying two
+ * sources in order:
+ *   1. Device-model lookup table (good — fixed per-phone calibration).
+ *   2. Hardcoded default scaling (safety net — matches pre-fix behavior).
+ *
+ * `lensZoom` is the iPhone-facing zoom factor the user filmed at
+ * (0.5 for ultrawide, 1 for main, 2 / 3 for telephoto). Apparent
+ * pixel size of a fixed object scales linearly with zoom, so f_px
+ * scales linearly with zoom too.
+ *
+ * `thumbnailUri` is accepted for forward compatibility with a future
+ * EXIF or video-container metadata reader, but is currently unused.
+ */
+export async function getFocalLengthPx(
+  _thumbnailUri: string,
+  imageWidth: number,
+  lensZoom: number = 1
+): Promise<FocalLengthResult> {
+  const cal = lookupCamera(getDeviceModelId());
+  if (cal) {
+    return {
+      focalPx:
+        (cal.mainFocalMM / cal.mainSensorWidthMM) * imageWidth * lensZoom,
+      source: "device",
+    };
   }
-  
-  /**
-   * Estimate focal length in pixels from iPhone metadata
-   *
-   * focalLengthPx = (focalLengthMM / sensorWidthMM) * imageWidthPx
-   *
-   * Common iPhone values:
-   *   iPhone 15/16 main: ~26mm equiv, sensor ~6.86mm, 4032px wide
-   *   → focalLengthPx ≈ 3470
-   *
-   * If we can't read EXIF, we use a reasonable iPhone default.
-   *
-   * @param focalLengthMM - focal length from EXIF (mm), optional
-   * @param imageWidthPx  - image width in pixels
-   * @param sensorWidthMM - sensor width in mm (default iPhone main)
-   * @returns focal length in pixels
-   */
-  export function estimateFocalLengthPx(
-    focalLengthMM: number = 6.86,
-    imageWidthPx: number = 1920,
-    sensorWidthMM: number = 6.86
-  ): number {
-    return (focalLengthMM / sensorWidthMM) * imageWidthPx;
-  }
-  
-  /**
-   * Default iPhone focal length in pixels for 1920px wide video
-   * iPhone main camera ≈ 26mm equiv, 6.86mm sensor
-   * At 1920px: f_px ≈ (6.86 / 6.86) * 1920 = 1920
-   *
-   * Wait — that's the physical focal length, not equivalent.
-   * The actual physical focal length of iPhone main is ~6.86mm
-   * and sensor width is ~6.86mm, so f_px = 1920.
-   *
-   * BUT the 35mm equivalent focal length is 26mm, which means:
-   * f_px = (26 / 36) * imageWidth for 35mm equiv
-   * For 1920: f_px = 0.722 * 1920 = 1387
-   *
-   * The correct formula using physical focal length:
-   * f_px = (physicalFL / sensorWidth) * imageWidthPx
-   * f_px = (6.86 / 6.86) * 1920 = 1920
-   *
-   * Hmm, these should give the same result. Let's use the
-   * physical measurement which is more direct.
-   */
-  export const DEFAULT_FOCAL_LENGTH_PX = 1920;
+
+  return {
+    focalPx: DEFAULT_FOCAL_LENGTH_PX * (imageWidth / 1920) * lensZoom,
+    source: "default",
+  };
+}

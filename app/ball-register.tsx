@@ -59,6 +59,7 @@ export default function BallRegisterScreen() {
   } | null>(null);
 
   const [balls, setBalls] = useState<RegisteredBall[]>([]);
+  const [sensitivity, setSensitivity] = useState<'low' | 'med' | 'high'>('med');
 
   async function takePhoto() {
     try {
@@ -132,9 +133,12 @@ export default function BallRegisterScreen() {
 
     const { locationX, locationY } = event.nativeEvent;
 
-    // Map display coordinates to image coordinates
-    const containerWidth = 380;
-    const containerHeight = 300;
+    // Map display coordinates to image coordinates. The Pressable is now
+    // 2x the old display size (sized via styles.photoZoom) so the user
+    // can tap small balls more precisely; locationX/Y are local to the
+    // 760x600 Pressable regardless of how the user scrolled within it.
+    const containerWidth = 760;
+    const containerHeight = 600;
 
     const scale = Math.min(
       containerWidth / imgDims.width,
@@ -157,7 +161,7 @@ export default function BallRegisterScreen() {
 
     try {
       // Sample with larger radius (25px) for better histogram
-      const profile = await sampleColor(webviewRef, imgX, imgY, 25);
+      const profile = await sampleColor(webviewRef, imgX, imgY, 25, sensitivity);
 
       if (!profile) {
         Alert.alert("Error", "Could not analyze color. Tap closer to the center.");
@@ -299,23 +303,54 @@ export default function BallRegisterScreen() {
         {step === "tap" && currentPhoto && (
           <View>
             <Text style={styles.subtitle}>
-              Tap the CENTER of the ball to sample its color
+              Drag to pan, then tap the CENTER of the ball
             </Text>
-            <Pressable onPress={handleTap} style={styles.photoWrap}>
-              <Image
-                source={{ uri: currentPhoto }}
-                style={styles.photo}
-                resizeMode="contain"
-              />
-              {detecting && (
-                <View style={styles.detectOverlay}>
-                  <ActivityIndicator color="#4fc3f7" />
-                  <Text style={styles.detectTxt}>
-                    Building color histogram...
-                  </Text>
-                </View>
-              )}
-            </Pressable>
+            <View style={styles.sensRow}>
+              <Text style={styles.sensLabel}>Color match:</Text>
+              {(['low', 'med', 'high'] as const).map((level) => {
+                const selected = sensitivity === level;
+                const label = level === 'low' ? 'Low' : level === 'med' ? 'Med' : 'High';
+                return (
+                  <Pressable
+                    key={level}
+                    onPress={() => setSensitivity(level)}
+                    style={[styles.sensBtn, selected && styles.sensBtnSelected]}
+                  >
+                    <Text style={[styles.sensBtnTxt, selected && styles.sensBtnTxtSelected]}>
+                      {label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            <View style={styles.photoWrap}>
+              <ScrollView
+                style={{ flex: 1 }}
+                contentContainerStyle={{ flexGrow: 1 }}
+              >
+                <ScrollView
+                  horizontal
+                  style={{ flex: 1 }}
+                  contentContainerStyle={{ flexGrow: 1 }}
+                >
+                  <Pressable onPress={handleTap} style={styles.photoZoom}>
+                    <Image
+                      source={{ uri: currentPhoto }}
+                      style={{ width: "100%", height: "100%" }}
+                      resizeMode="contain"
+                    />
+                    {detecting && (
+                      <View style={styles.detectOverlay}>
+                        <ActivityIndicator color="#4fc3f7" />
+                        <Text style={styles.detectTxt}>
+                          Building color histogram...
+                        </Text>
+                      </View>
+                    )}
+                  </Pressable>
+                </ScrollView>
+              </ScrollView>
+            </View>
 
             <Pressable
               onPress={() => {
@@ -458,12 +493,52 @@ const styles = StyleSheet.create({
     paddingVertical: 60,
   },
   loadingTxt: { color: "#7a8ba3", fontSize: 14, marginTop: 12 },
+  sensRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 16,
+    marginBottom: 10,
+  },
+  sensLabel: {
+    color: "#7a8ba3",
+    fontSize: 13,
+    marginRight: 4,
+  },
+  sensBtn: {
+    flex: 1,
+    borderWidth: 1,
+    borderColor: "#1e2d42",
+    borderRadius: 8,
+    paddingVertical: 8,
+    alignItems: "center",
+    backgroundColor: "#0e1825",
+  },
+  sensBtnSelected: {
+    backgroundColor: "#4fc3f7",
+    borderColor: "#4fc3f7",
+  },
+  sensBtnTxt: {
+    color: "#7a8ba3",
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  sensBtnTxtSelected: {
+    color: "#0a0e17",
+  },
   photoWrap: {
     height: 300,
     marginHorizontal: 16,
     borderRadius: 12,
     overflow: "hidden",
     backgroundColor: "#000",
+    position: "relative",
+  },
+  // 2x the visible viewport so the photo lands big enough for precise
+  // ball-center taps. Inner nested ScrollViews handle pan in both axes.
+  photoZoom: {
+    width: 760,
+    height: 600,
     position: "relative",
   },
   photo: { width: "100%", height: "100%" },

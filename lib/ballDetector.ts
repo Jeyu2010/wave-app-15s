@@ -3,6 +3,7 @@ export type ColorProfile = {
     satRange: [number, number];
     valRange: [number, number];
     huePeak: number;
+    sensitivity?: 'low' | 'med' | 'high';
   };
   
   export type Detection = {

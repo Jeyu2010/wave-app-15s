@@ -41,6 +41,7 @@ export default function RecordScreen() {
   const hasBalls = !!registeredBalls;
 
   const [elapsedSec, setElapsedSec] = useState(0);
+  const [lensZoom, setLensZoom] = useState<'0.5' | '1' | '2' | '3'>('1');
 
   useEffect(() => {
     if (!isRecording) {
@@ -185,6 +186,7 @@ export default function RecordScreen() {
     const navParams: Record<string, string> = {
       videoUri,
       registeredBalls: registeredBalls!,
+      lensZoom,
     };
     if (motionUri) navParams.motionUri = motionUri;
     if (videoDurationMs !== undefined && videoDurationMs > 0) {
@@ -276,6 +278,31 @@ export default function RecordScreen() {
           <Text style={styles.ballCount}>
             {JSON.parse(registeredBalls).length} ball(s) registered
           </Text>
+
+          {!isRecording && (
+            <View style={styles.lensRow}>
+              <Text style={styles.lensLabel}>Lens:</Text>
+              {(['0.5', '1', '2', '3'] as const).map((z) => {
+                const selected = lensZoom === z;
+                return (
+                  <Pressable
+                    key={z}
+                    onPress={() => setLensZoom(z)}
+                    style={[styles.lensBtn, selected && styles.lensBtnSelected]}
+                  >
+                    <Text
+                      style={[
+                        styles.lensBtnTxt,
+                        selected && styles.lensBtnTxtSelected,
+                      ]}
+                    >
+                      {z}×
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          )}
         </View>
 
         <View style={{ flex: 1 }} />
@@ -363,6 +390,37 @@ const styles = StyleSheet.create({
     color: "#4fc3f7",
     fontSize: 12,
     marginTop: 4,
+  },
+  lensRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    marginTop: 10,
+  },
+  lensLabel: {
+    color: "#7a8ba3",
+    fontSize: 12,
+    marginRight: 4,
+  },
+  lensBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: "#1e2d42",
+    backgroundColor: "rgba(0,0,0,0.4)",
+  },
+  lensBtnSelected: {
+    backgroundColor: "#4fc3f7",
+    borderColor: "#4fc3f7",
+  },
+  lensBtnTxt: {
+    color: "#c8d6e5",
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  lensBtnTxtSelected: {
+    color: "#0a0e17",
   },
   bottomBar: {
     flexDirection: "row",

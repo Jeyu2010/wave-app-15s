@@ -23,7 +23,7 @@ export default function TabLayout() {
       />
       <Tabs.Screen
         name="record2"
-        options={{ title: "Record (YOLO)" }}
+        options={{ title: "Record (YOLO)", href: null }}
       />
     </Tabs>
   );

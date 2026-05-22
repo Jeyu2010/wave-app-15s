@@ -58,10 +58,25 @@ function rgbToHsv(r, g, b) {
   };
 }
 
+// ---- SENSITIVITY PRESETS ----
+// hueDilate accepts the pixel's bin plus N neighbors on each side (mod 36,
+// so red wraps). Tunables consolidated here so the Low/Med/High button row
+// on the register screen can pick a preset without touching the matcher.
+
+const SENSITIVITY_PARAMS = {
+  low:  { satExpand: 25, valExpand: 25, hueDilate: 0, scoreThresh: 0.02  },
+  med:  { satExpand: 35, valExpand: 35, hueDilate: 1, scoreThresh: 0.01  },
+  high: { satExpand: 50, valExpand: 50, hueDilate: 2, scoreThresh: 0.005 },
+};
+
+function getSensParams(profile) {
+  return SENSITIVITY_PARAMS[profile && profile.sensitivity] || SENSITIVITY_PARAMS.med;
+}
+
 // ---- COLOR PROFILING ----
 // Build a 36-bin hue histogram from a large sample area
 
-function buildProfile(imageData, cx, cy, radius) {
+function buildProfile(imageData, cx, cy, radius, sensitivity) {
   const w = imageData.width;
   const h = imageData.height;
   const d = imageData.data;
@@ -77,7 +92,11 @@ function buildProfile(imageData, cx, cy, radius) {
       if (px < 0 || py < 0 || px >= w || py >= h) continue;
       const i = (py * w + px) * 4;
       const hsv = rgbToHsv(d[i], d[i+1], d[i+2]);
-      if (hsv.v < 10 || (hsv.s < 8 && hsv.v > 90)) continue;
+      // Only reject near-pitch-black and near-pure-white pixels — the
+      // rest, including subtle ball-surface highlights and shaded sides,
+      // belong in the histogram so the matcher learns the full range
+      // the ball can look like under varying lighting.
+      if (hsv.v < 5 || (hsv.s < 5 && hsv.v > 95)) continue;
       const bin = Math.min(35, Math.floor(hsv.h / 10));
       hueHist[bin] += 1;
       if (hsv.s < satMin) satMin = hsv.s;
@@ -99,11 +118,14 @@ function buildProfile(imageData, cx, cy, radius) {
     if (hueHist[i] > peakVal) { peakVal = hueHist[i]; peakBin = i; }
   }
 
+  const sp = SENSITIVITY_PARAMS[sensitivity] || SENSITIVITY_PARAMS.med;
+
   return {
     hueHist: hueHist,
-    satRange: [Math.max(satMin - 20, 5), Math.min(satMax + 20, 100)],
-    valRange: [Math.max(valMin - 20, 5), Math.min(valMax + 20, 100)],
-    huePeak: peakBin * 10 + 5
+    satRange: [Math.max(satMin - sp.satExpand, 5), Math.min(satMax + sp.satExpand, 100)],
+    valRange: [Math.max(valMin - sp.valExpand, 5), Math.min(valMax + sp.valExpand, 100)],
+    huePeak: peakBin * 10 + 5,
+    sensitivity: sensitivity || 'med'
   };
 }
 
@@ -115,20 +137,41 @@ function backproject(imageData, profile) {
   const h = imageData.height;
   const d = imageData.data;
   const mask = new Uint8Array(w * h);
+  const sp = getSensParams(profile);
+
+  // Tiered matching:
+  //   Tier 1 (strong-hue, score > 1.4×threshold): bypass sat/val gates.
+  //     Catches sun-glint pixels (low sat) and shadow pixels (low val)
+  //     that have the right hue but fall outside the registered sat/val.
+  //   Tier 2 (weak-hue, score > threshold): also require sat/val in
+  //     range. Same as the pre-change behavior — protects against
+  //     false positives when the hue match is ambiguous.
+  const strongThresh = sp.scoreThresh * 1.4;
 
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       const i = (y * w + x) * 4;
       const hsv = rgbToHsv(d[i], d[i+1], d[i+2]);
 
-      if (hsv.s < profile.satRange[0] || hsv.s > profile.satRange[1]) continue;
-      if (hsv.v < profile.valRange[0] || hsv.v > profile.valRange[1]) continue;
-
       const bin = Math.min(35, Math.floor(hsv.h / 10));
-      const score = profile.hueHist[bin];
 
-      // Threshold: if this hue bin had significant presence in the sample
-      if (score > 0.02) {
+      // Dilated hue match: accept the bin's score OR the max of any
+      // neighbor within ±sp.hueDilate bins, wrapped mod 36.
+      let score = profile.hueHist[bin];
+      for (let dd = 1; dd <= sp.hueDilate; dd++) {
+        const left = (bin - dd + 36) % 36;
+        const right = (bin + dd) % 36;
+        if (profile.hueHist[left]  > score) score = profile.hueHist[left];
+        if (profile.hueHist[right] > score) score = profile.hueHist[right];
+      }
+
+      if (score > strongThresh) {
+        // Tier 1 — accept regardless of sat/val.
+        mask[y * w + x] = 1;
+      } else if (score > sp.scoreThresh) {
+        // Tier 2 — fall back to the strict three-gate check.
+        if (hsv.s < profile.satRange[0] || hsv.s > profile.satRange[1]) continue;
+        if (hsv.v < profile.valRange[0] || hsv.v > profile.valRange[1]) continue;
         mask[y * w + x] = 1;
       }
     }
@@ -288,9 +331,11 @@ function detectAtScale(canvas, ctx, profile, prevDetection, targetW) {
   // Histogram backprojection
   const bp = backproject(imageData, profile);
 
-  // Morphological cleanup
-  let cleaned = erode(bp.mask, bp.width, bp.height, 1);
-  cleaned = dilate(cleaned, bp.width, bp.height, 2);
+  // Skip erode so small / distant balls (2-3 px in low-res) survive into
+  // the blob pass. A single dilate still bridges 1-px gaps between
+  // disconnected ball fragments. False-positive noise is rejected
+  // downstream by selectBestBlob (circularity, area, motion bonus).
+  const cleaned = dilate(bp.mask, bp.width, bp.height, 1);
 
   // Find blobs (minimum size scales with resolution)
   const minBlobSize = Math.max(2, Math.round(targetW / 160));
@@ -350,8 +395,10 @@ function refineDetection(blob, scale, fullW, fullH, profile, ballId) {
   const cropData = cropCtx.getImageData(0, 0, cropW, cropH);
   const bp = backproject(cropData, profile);
 
-  let cleaned = erode(bp.mask, bp.width, bp.height, 1);
-  cleaned = dilate(cleaned, bp.width, bp.height, 1);
+  // Same morphology-relaxation as detectAtScale — refine fails on tiny
+  // ball crops if we erode first. Crop is already spatially-constrained,
+  // so noise risk is low.
+  const cleaned = dilate(bp.mask, bp.width, bp.height, 1);
 
   const blobs = findBlobs(cleaned, bp.width, bp.height, 3);
 
@@ -420,7 +467,7 @@ window.addEventListener('message', function(e) {
 
     if (msg.type === 'sampleColor') {
       const imageData = mainCtx.getImageData(0, 0, mainCanvas.width, mainCanvas.height);
-      const profile = buildProfile(imageData, msg.x, msg.y, msg.radius || 25);
+      const profile = buildProfile(imageData, msg.x, msg.y, msg.radius || 25, msg.sensitivity);
       window.ReactNativeWebView.postMessage(JSON.stringify({
         type: 'colorProfile',
         profile: profile
@@ -550,8 +597,7 @@ window.addEventListener('message', function(e) {
         cropCtx.drawImage(mainCanvas, bx, by, bw, bh, 0, 0, bw, bh);
         const cropData = cropCtx.getImageData(0, 0, bw, bh);
         const bp = backproject(cropData, msg.profile);
-        let cleaned = erode(bp.mask, bw, bh, 1);
-        cleaned = dilate(cleaned, bw, bh, 1);
+        const cleaned = dilate(bp.mask, bw, bh, 1);
         const blobs = findBlobs(cleaned, bw, bh, 3);
 
         if (blobs.length > 0) {
@@ -705,11 +751,12 @@ export async function sampleColor(
   webview: RefObject<WebView | null>,
   x: number,
   y: number,
-  radius: number = 25
+  radius: number = 25,
+  sensitivity: 'low' | 'med' | 'high' = 'med'
 ): Promise<ColorProfile | null> {
   const result = await sendAndWait(
     webview,
-    { type: "sampleColor", x, y, radius },
+    { type: "sampleColor", x, y, radius, sensitivity },
     "colorProfile"
   );
   return result.profile;

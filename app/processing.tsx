@@ -23,6 +23,7 @@ import {
 import {
   computeDistance,
   DEFAULT_FOCAL_LENGTH_PX,
+  getFocalLengthPx,
 } from "../lib/distanceCalc";
 
 type MotionSample = {
@@ -40,7 +41,7 @@ const ZERO_ORIENTATION: Orientation = { roll: 0, pitchDown: 0 };
 const FRAME_INTERVAL_MS = 100;
 const MAX_FRAMES = 3000;
 const FPS = 1000 / FRAME_INTERVAL_MS;
-const SEGMENT_SEC = 15;
+const SEGMENT_SEC = 20;
 const SEGMENT_FRAMES = SEGMENT_SEC * FPS;
 const SMOOTHING_RADIUS = 4;
 
@@ -70,6 +71,11 @@ export default function ProcessingScreen() {
 
   const videoUri = params.videoUri as string;
   const balls: BallInfo[] = JSON.parse(params.registeredBalls as string);
+
+  // Lens zoom the user picked at record time. Old recordings without
+  // this param default to 1× (main lens) for backwards compatibility.
+  const lensZoomStr = params.lensZoom as string | undefined;
+  const lensZoom = lensZoomStr ? parseFloat(lensZoomStr) : 1;
 
   const [status, setStatus] = useState("Preparing vision engine...");
   const [progress, setProgress] = useState(0);
@@ -371,14 +377,26 @@ export default function ProcessingScreen() {
 
       // Coordinate system source of truth: detector outputs (x, y) in
       // thumbnail-pixel space, so cx/cy/f must live in that same space.
-      // Scale focal length to the actual thumbnail width — the calibrated
-      // DEFAULT_FOCAL_LENGTH_PX = 1920 is for a 1920-wide image.
+      // Focal length is now resolved from EXIF → device table → default,
+      // surfacing which path won via the status string so the user
+      // knows whether the distance numbers are trustworthy.
       cx = imageWidth > 0 ? imageWidth / 2 : 0;
       cy = imageHeight > 0 ? imageHeight / 2 : 0;
-      focalPx =
-        imageWidth > 0
-          ? DEFAULT_FOCAL_LENGTH_PX * (imageWidth / 1920)
-          : DEFAULT_FOCAL_LENGTH_PX;
+      if (imageWidth > 0 && extracted.length > 0) {
+        const fl = await getFocalLengthPx(
+          extracted[0].uri,
+          imageWidth,
+          lensZoom
+        );
+        focalPx = fl.focalPx;
+        const sourceLabel =
+          fl.source === "device"
+            ? "Calibrated from device profile"
+            : "Using default calibration — may be inaccurate";
+        setStatus(sourceLabel);
+      } else {
+        focalPx = DEFAULT_FOCAL_LENGTH_PX;
+      }
 
       setTrackingResults(allTracking);
 
@@ -456,9 +474,9 @@ export default function ProcessingScreen() {
 
       // Drop low-confidence detections before any analysis. The detector's
       // confidence (visionEngine.ts: circularity × aspectRatio × min(area/100, 1))
-      // floors at 0.3 for fallback frames, so 0.4 cuts obvious junk while
-      // still leaving most real detections intact.
-      const MIN_CONFIDENCE = 0.4;
+      // floors at 0.3 for fallback frames. 0.2 keeps fallback frames AND
+      // small/distant balls whose low pixel-area drives confidence down.
+      const MIN_CONFIDENCE = 0.2;
       primary.frames = primary.frames.filter(
         (f) => f.confidence >= MIN_CONFIDENCE
       );
@@ -539,7 +557,7 @@ export default function ProcessingScreen() {
           const fi = primary.frames[i].frameIndex;
           if (fi >= lo && fi < hi) idxs.push(i);
         }
-        if (idxs.length < SEGMENT_FRAMES * 0.6) continue;
+        if (idxs.length < SEGMENT_FRAMES * 0.3) continue;
 
         // MAD-based outlier reject on pixel diameter: kill splash /
         // partial-occlusion frames before they bias either distance
@@ -553,7 +571,7 @@ export default function ProcessingScreen() {
         const filteredIdxs = idxs.filter(
           (i) => Math.abs(smoothedPixD[i] - medSeg) <= cut
         );
-        if (filteredIdxs.length < SEGMENT_FRAMES * 0.6) continue;
+        if (filteredIdxs.length < SEGMENT_FRAMES * 0.3) continue;
 
         let fit;
         try {
@@ -615,6 +633,8 @@ export default function ProcessingScreen() {
       const points = segments.map((s) => ({
         distance: Math.round((anchorDist - s.distanceM) * 10) / 10,
         amplitude: s.amplitudeM,
+        period: s.period,
+        periodConf: s.periodConf,
       }));
 
       let summary =
