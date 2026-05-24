@@ -1,10 +1,14 @@
 import { lookupCamera } from "./iphoneCameraTable";
 
 // expo-device is a native module; older dev-client builds may not have
-// it compiled in. Defer the require so a missing native module degrades
-// to "no device lookup" instead of crashing the screen on import.
+// it compiled in. Check the Expo module registry BEFORE require() so a
+// missing native module degrades to "no device lookup" silently instead
+// of red-boxing (expo-modules-core reports the error to RN's exception
+// manager before our try/catch can swallow it).
 function getDeviceModelId(): string | null {
   try {
+    const expoGlobal = (globalThis as any).expo;
+    if (!expoGlobal?.modules?.ExpoDevice) return null;
     const Device = require("expo-device");
     return Device?.modelId ?? null;
   } catch {
