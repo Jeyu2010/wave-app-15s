@@ -10,7 +10,7 @@
     "newArchEnabled": true,
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "com.jeyusong2.myapp",
+      "bundleIdentifier": "com.jeyusong.myapp",
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false
       }
@@ -24,7 +24,7 @@
       },
       "edgeToEdgeEnabled": true,
       "predictiveBackGestureEnabled": false,
-      "package": "com.jeyusong2.myapp"
+      "package": "com.jeyusong.myapp"
     },
     "web": {
       "output": "static",
