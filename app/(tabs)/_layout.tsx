@@ -1,5 +1,9 @@
 import { Tabs } from "expo-router";
 
+export const unstable_settings = {
+  initialRouteName: "index",
+};
+
 export default function TabLayout() {
   return (
     <Tabs
@@ -15,15 +19,23 @@ export default function TabLayout() {
     >
       <Tabs.Screen
         name="index"
-        options={{ title: "Manual" }}
+        options={{ title: "Home" }}
       />
       <Tabs.Screen
         name="record"
         options={{ title: "Record" }}
       />
       <Tabs.Screen
+        name="manual"
+        options={{ title: "Manual" }}
+      />
+      <Tabs.Screen
         name="record2"
         options={{ title: "Record (YOLO)", href: null }}
+      />
+      <Tabs.Screen
+        name="explore"
+        options={{ href: null }}
       />
     </Tabs>
   );

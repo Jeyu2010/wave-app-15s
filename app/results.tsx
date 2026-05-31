@@ -31,13 +31,7 @@ export default function ResultsScreen() {
     .map((pt) => {
       const tForSeg = pt.period ?? T;
       try {
-        const branch = pt.amplitude < As ? "deep" : "shallow";
-        const depth = computeDepth(
-          tForSeg,
-          As,
-          pt.amplitude,
-          branch as "shallow" | "deep"
-        );
+        const depth = computeDepth(tForSeg, As, pt.amplitude);
         return {
           distance: pt.distance,
           amplitude: pt.amplitude,

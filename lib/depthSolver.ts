@@ -67,8 +67,8 @@ function solveForZ(
     // G rises from 0 to G_MAX on (0, 1.2)
     return bisect(P, 0.001, Z_PEAK, true);
   } else {
-    // G falls from G_MAX to ~0.5 on (1.2, ∞)
-    // Use Z_S (= π) as upper bound since that's start of shoaling
+    // G falls from G_MAX to ~0.5 on (1.2, ∞). Unused by the app since z_s
+    // now sits on the shallow branch — kept here for completeness.
     return bisect(P, Z_PEAK, 10, false);
   }
 }
@@ -90,18 +90,17 @@ export function computeDepth(
 }
 
 /**
- * Compute depth profile from multiple amplitude measurements
+ * Compute depth profile from multiple amplitude measurements.
+ * Reference z_s sits on the shallow/increasing branch (kh < 1.2), so every
+ * measured point is solved on the shallow branch as well.
  */
 export function computeProfile(
   T: number,
   As: number,
   points: { distance: number; amplitude: number }[]
 ): { distance: number; depth: number }[] {
-  return points.map((pt) => {
-    const branch = pt.amplitude < As ? "deep" : "shallow";
-    return {
-      distance: pt.distance,
-      depth: computeDepth(T, As, pt.amplitude, branch),
-    };
-  });
+  return points.map((pt) => ({
+    distance: pt.distance,
+    depth: computeDepth(T, As, pt.amplitude),
+  }));
 }

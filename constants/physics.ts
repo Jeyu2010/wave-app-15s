@@ -1,9 +1,11 @@
 // Acceleration due to gravity (m/s²)
 export const G = 9.81;
 
-// Dimensionless depth at the start of shoaling: z_s = kh = π
-// This corresponds to h/λ = 1/2 (deep water boundary)
-export const Z_S = Math.PI;
+// Dimensionless depth (kh) at the reference point — where shoaling lifts the
+// wave back above its deep-water height, i.e. where it visibly "starts to rise."
+// This is the depth assumed at segment 1 (where the user throws the ball).
+// kh ≈ 0.63 corresponds to h/λ ≈ 0.10 (e.g. ~5.6 m for a 6 s wave).
+export const Z_S = 0.63;
 
 // Precomputed reference values at z_s = π
 // n(z) = 0.5 * (1 + 2z / sinh(2z))
