@@ -11,12 +11,15 @@ import {
 } from "react-native";
 import * as VideoThumbnails from "expo-video-thumbnails";
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { fitSine, pixelToReal } from "../lib/signalAnalysis";
+import {
+  fitSine,
+  fitSineAtFrequency,
+  pixelToReal,
+} from "../lib/signalAnalysis";
 import {
   computeDistance,
   DEFAULT_FOCAL_LENGTH_PX,
 } from "../lib/distanceCalc";
-import { computeDepth } from "../lib/depthSolver";
 
 const FRAME_COUNT = 24;
 const FRAME_INTERVAL_MS = 250;
@@ -199,20 +202,22 @@ export default function AnnotateScreen() {
     // Sine-fit the ball with the most taps to derive both period
     // and a confidence score for the period estimate.
     let globalPeriod = 0;
+    let globalFrequency = 0;
     let periodConfidence = 0;
     let bestTapCount = 0;
 
     for (const ball of balls) {
       const ballTaps = getTapsForBall(ball.id);
       if (ballTaps.length > bestTapCount && ballTaps.length >= 6) {
-        bestTapCount = ballTaps.length;
         try {
           const samples = ballTaps.map((t) => ({
             frameIndex: t.frameIndex,
             y: t.y,
           }));
           const fit = fitSine(samples, fps);
+          bestTapCount = ballTaps.length;
           globalPeriod = fit.period;
+          globalFrequency = fit.frequency;
           periodConfidence = fit.confidence;
         } catch {
           // singular fit — keep looking
@@ -248,7 +253,7 @@ export default function AnnotateScreen() {
           frameIndex: t.frameIndex,
           y: t.y,
         }));
-        const fit = fitSine(samples, fps);
+        const fit = fitSineAtFrequency(samples, fps, globalFrequency);
         const realAmp = pixelToReal(
           fit.amplitude,
           size.pixelDiameter,
@@ -275,7 +280,7 @@ export default function AnnotateScreen() {
     if (ballResults.length === 0) {
       Alert.alert(
         "Not enough data",
-        "Track each ball in at least 4 frames"
+        "Track each ball in at least 6 frames"
       );
       return;
     }

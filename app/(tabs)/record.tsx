@@ -6,8 +6,12 @@ import {
   StyleSheet,
   Alert,
   ActivityIndicator,
+  Platform,
 } from "react-native";
-import { CameraView, useCameraPermissions } from "expo-camera";
+import {
+  CameraView,
+  useCameraPermissions,
+} from "expo-camera";
 import * as ImagePicker from "expo-image-picker";
 import { useRouter, useLocalSearchParams } from "expo-router";
 import { DeviceMotion, DeviceMotionMeasurement } from "expo-sensors";
@@ -20,7 +24,58 @@ type MotionSample = {
   az: number;
   beta?: number; // rotation Euler angles, when present
   gamma?: number;
+  orientation?: number;
 };
+
+type LensZoom = "0.5" | "1" | "2" | "3";
+
+const CAMERA_CHOICES: {
+  id: LensZoom;
+  label: string;
+  zoomFactor: number;
+  iosPreviewZoom: number;
+  androidPreviewZoom: number;
+}[] = [
+  {
+    id: "0.5",
+    label: "0.5x Ultra",
+    zoomFactor: 0.5,
+    iosPreviewZoom: 0,
+    androidPreviewZoom: 0,
+  },
+  {
+    id: "1",
+    label: "1x Wide",
+    zoomFactor: 1,
+    iosPreviewZoom: 0,
+    androidPreviewZoom: 0,
+  },
+  {
+    id: "2",
+    label: "2x Zoom",
+    zoomFactor: 2,
+    iosPreviewZoom: 0.28,
+    androidPreviewZoom: 0.2,
+  },
+  {
+    id: "3",
+    label: "3x Zoom",
+    zoomFactor: 3,
+    iosPreviewZoom: 0.42,
+    androidPreviewZoom: 0.3,
+  },
+];
+
+function findLensForChoice(lenses: string[], zoom: LensZoom): string | undefined {
+  if (zoom !== "0.5") return undefined;
+  return lenses.find((lens) => lens.toLowerCase().includes("ultra"));
+}
+
+function previewZoomForChoice(choice: (typeof CAMERA_CHOICES)[number]): number {
+  return Platform.OS === "android"
+    ? choice.androidPreviewZoom
+    : choice.iosPreviewZoom;
+}
 
 export default function RecordScreen() {
   const router = useRouter();
@@ -41,7 +96,14 @@ export default function RecordScreen() {
   const hasBalls = !!registeredBalls;
 
   const [elapsedSec, setElapsedSec] = useState(0);
-  const [lensZoom, setLensZoom] = useState<'0.5' | '1' | '2' | '3'>('1');
+  const [lensZoom, setLensZoom] = useState<LensZoom>("1");
+  const [availableLenses, setAvailableLenses] = useState<string[]>([]);
+
+  const selectedCamera =
+    CAMERA_CHOICES.find((choice) => choice.id === lensZoom) ??
+    CAMERA_CHOICES[1];
+  const selectedLens = findLensForChoice(availableLenses, lensZoom);
+  const previewZoom = previewZoomForChoice(selectedCamera);
 
   useEffect(() => {
     if (!isRecording) {
@@ -93,6 +155,7 @@ export default function RecordScreen() {
         az: a.z ?? 0,
         beta: d.rotation?.beta,
         gamma: d.rotation?.gamma,
+        orientation: d.orientation,
       });
     });
   }
@@ -158,7 +221,7 @@ export default function RecordScreen() {
         if (video?.uri) {
           goToProcessing(video.uri, motionUri, videoDurationMs);
         }
-      } catch (e) {
+      } catch {
         if (useSensors) {
           motionSubRef.current?.remove();
           motionSubRef.current = null;
@@ -186,8 +249,11 @@ export default function RecordScreen() {
     const navParams: Record<string, string> = {
       videoUri,
       registeredBalls: registeredBalls!,
-      lensZoom,
+      lensZoom: String(selectedCamera.zoomFactor),
+      cameraLabel: selectedCamera.label,
+      previewZoom: previewZoom.toFixed(3),
     };
+    if (selectedLens) navParams.selectedLens = selectedLens;
     if (motionUri) navParams.motionUri = motionUri;
     if (videoDurationMs !== undefined && videoDurationMs > 0) {
       navParams.videoDurationMs = String(Math.round(videoDurationMs));
@@ -230,9 +296,9 @@ export default function RecordScreen() {
       <View style={styles.center}>
         <Text style={styles.setupTitle}>Tilt sensors not available</Text>
         <Text style={styles.setupDesc}>
-          This device's motion sensors aren't reachable, so the app
-          can't compensate for camera tilt. Distance and amplitude
-          will assume the camera was held perfectly level.
+          Motion sensors are not reachable, so the app cannot compensate
+          for camera tilt. Distance and amplitude will assume the camera
+          was held perfectly level.
         </Text>
         <Pressable
           onPress={() => setSensorsAcked(true)}
@@ -264,9 +330,20 @@ export default function RecordScreen() {
     <View style={styles.container}>
       <View style={{ flex: 1 }}>
         <CameraView
+          key={(selectedLens ?? "default") + "-" + previewZoom}
           ref={cameraRef}
           style={StyleSheet.absoluteFill}
           mode="video"
+          facing="back"
+          selectedLens={selectedLens}
+          zoom={previewZoom}
+          onAvailableLensesChanged={(event) => {
+            setAvailableLenses(event.lenses);
+          }}
+          onCameraReady={async () => {
+            const lenses = await cameraRef.current?.getAvailableLensesAsync();
+            if (lenses && lenses.length > 0) setAvailableLenses(lenses);
+          }}
         />
 
         <View style={styles.topBar}>
@@ -280,28 +357,38 @@ export default function RecordScreen() {
           </Text>
 
           {!isRecording && (
-            <View style={styles.lensRow}>
-              <Text style={styles.lensLabel}>Lens:</Text>
-              {(['0.5', '1', '2', '3'] as const).map((z) => {
-                const selected = lensZoom === z;
-                return (
-                  <Pressable
-                    key={z}
-                    onPress={() => setLensZoom(z)}
-                    style={[styles.lensBtn, selected && styles.lensBtnSelected]}
-                  >
-                    <Text
+            <>
+              <View style={styles.lensRow}>
+                <Text style={styles.lensLabel}>Camera:</Text>
+                {CAMERA_CHOICES.map((choice) => {
+                  const selected = lensZoom === choice.id;
+                  return (
+                    <Pressable
+                      key={choice.id}
+                      onPress={() => setLensZoom(choice.id)}
                       style={[
-                        styles.lensBtnTxt,
-                        selected && styles.lensBtnTxtSelected,
+                        styles.lensBtn,
+                        selected && styles.lensBtnSelected,
                       ]}
                     >
-                      {z}×
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
+                      <Text
+                        style={[
+                          styles.lensBtnTxt,
+                          selected && styles.lensBtnTxtSelected,
+                        ]}
+                      >
+                        {choice.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              <Text style={styles.cameraHint}>
+                {selectedLens
+                  ? "Using " + selectedLens
+                  : "Using default back camera"}
+              </Text>
+            </>
           )}
         </View>
 
@@ -421,6 +508,11 @@ const styles = StyleSheet.create({
   },
   lensBtnTxtSelected: {
     color: "#0a0e17",
+  },
+  cameraHint: {
+    color: "#7a8ba3",
+    fontSize: 11,
+    marginTop: 6,
   },
   bottomBar: {
     flexDirection: "row",

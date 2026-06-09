@@ -261,6 +261,10 @@ function findBlobs(mask, w, h, minSize) {
         blobs.push({
           cx: sumX / count,
           cy: sumY / count,
+          minX: minX,
+          maxX: maxX,
+          minY: minY,
+          maxY: maxY,
           width: bw,
           height: bh,
           area: count,
@@ -275,9 +279,117 @@ function findBlobs(mask, w, h, minSize) {
   return blobs;
 }
 
+function solve3x3(M, b) {
+  for (let col = 0; col < 3; col++) {
+    let pivot = col;
+    let pivotMag = Math.abs(M[col][col]);
+    for (let row = col + 1; row < 3; row++) {
+      const mag = Math.abs(M[row][col]);
+      if (mag > pivotMag) {
+        pivot = row;
+        pivotMag = mag;
+      }
+    }
+    if (pivotMag < 1e-9) return null;
+    if (pivot !== col) {
+      const tmpRow = M[col];
+      M[col] = M[pivot];
+      M[pivot] = tmpRow;
+      const tmpB = b[col];
+      b[col] = b[pivot];
+      b[pivot] = tmpB;
+    }
+    for (let row = col + 1; row < 3; row++) {
+      const factor = M[row][col] / M[col][col];
+      for (let k = col; k < 3; k++) M[row][k] -= factor * M[col][k];
+      b[row] -= factor * b[col];
+    }
+  }
+
+  const x = [0, 0, 0];
+  for (let row = 2; row >= 0; row--) {
+    let sum = b[row];
+    for (let k = row + 1; k < 3; k++) sum -= M[row][k] * x[k];
+    x[row] = sum / M[row][row];
+  }
+  return x;
+}
+
+function refineBlobDiameterFromMask(mask, w, h, blob) {
+  const cx = blob.cx;
+  const cy = blob.cy;
+  const areaDiameter = blob.diameter;
+  let edgeCount = 0;
+  let suu = 0, suv = 0, su1 = 0;
+  let svv = 0, sv1 = 0;
+  let s11 = 0;
+  let rhsU = 0, rhsV = 0, rhs1 = 0;
+  const minX = Math.max(0, blob.minX);
+  const maxX = Math.min(w - 1, blob.maxX);
+  const minY = Math.max(0, blob.minY);
+  const maxY = Math.min(h - 1, blob.maxY);
+
+  for (let y = minY; y <= maxY; y++) {
+    for (let x = minX; x <= maxX; x++) {
+      if (!mask[y * w + x]) continue;
+
+      const edge =
+        x === 0 ||
+        y === 0 ||
+        x === w - 1 ||
+        y === h - 1 ||
+        !mask[y * w + x - 1] ||
+        !mask[y * w + x + 1] ||
+        !mask[(y - 1) * w + x] ||
+        !mask[(y + 1) * w + x];
+      if (edge) {
+        const u = x + 0.5 - cx;
+        const v = y + 0.5 - cy;
+        const q = -(u * u + v * v);
+        suu += u * u;
+        suv += u * v;
+        su1 += u;
+        svv += v * v;
+        sv1 += v;
+        s11 += 1;
+        rhsU += u * q;
+        rhsV += v * q;
+        rhs1 += q;
+        edgeCount++;
+      }
+    }
+  }
+
+  let circleDiameter = areaDiameter;
+  if (edgeCount >= 6) {
+    const fit = solve3x3(
+      [
+        [suu, suv, su1],
+        [suv, svv, sv1],
+        [su1, sv1, s11],
+      ],
+      [rhsU, rhsV, rhs1]
+    );
+    if (fit) {
+      const centerU = -fit[0] / 2;
+      const centerV = -fit[1] / 2;
+      const radiusSq = centerU * centerU + centerV * centerV - fit[2];
+      if (radiusSq > 0) circleDiameter = 2 * Math.sqrt(radiusSq);
+    }
+  }
+
+  const boxDiameter = (blob.width + blob.height) / 2;
+  const lo = areaDiameter * 0.7;
+  const hi = areaDiameter * 1.35;
+  const clampedCircle = Math.max(lo, Math.min(hi, circleDiameter));
+  const diameter = 0.45 * areaDiameter + 0.4 * clampedCircle + 0.15 * boxDiameter;
+
+  return Math.max(1, diameter);
+}
+
 // ---- BEST BLOB SELECTION ----
 
-function selectBestBlob(blobs, prevDetection, scaleX, scaleY) {
+function selectBestBlob(blobs, prevDetection, fullToCanvasX, fullToCanvasY) {
   if (blobs.length === 0) return null;
 
   // Score each blob
@@ -299,8 +411,8 @@ function selectBestBlob(blobs, prevDetection, scaleX, scaleY) {
 
     // Motion prediction: prefer blobs near previous detection
     if (prevDetection) {
-      const predX = prevDetection.x / scaleX;
-      const predY = prevDetection.y / scaleY;
+      const predX = prevDetection.x * fullToCanvasX;
+      const predY = prevDetection.y * fullToCanvasY;
       const dist = Math.sqrt(
         Math.pow(blob.cx - predX, 2) +
         Math.pow(blob.cy - predY, 2)
@@ -320,11 +432,11 @@ function selectBestBlob(blobs, prevDetection, scaleX, scaleY) {
 
 // ---- MULTI-SCALE DETECTION ----
 
-function detectAtScale(canvas, ctx, profile, prevDetection, targetW) {
+function detectAtScale(canvas, ctx, profile, prevDetection, fullW, fullH) {
   const w = canvas.width;
   const h = canvas.height;
-  const scaleX = w / targetW;
-  const scaleY = scaleX;
+  const fullToCanvasX = w / fullW;
+  const fullToCanvasY = h / fullH;
 
   const imageData = ctx.getImageData(0, 0, w, h);
 
@@ -338,11 +450,11 @@ function detectAtScale(canvas, ctx, profile, prevDetection, targetW) {
   const cleaned = dilate(bp.mask, bp.width, bp.height, 1);
 
   // Find blobs (minimum size scales with resolution)
-  const minBlobSize = Math.max(2, Math.round(targetW / 160));
+  const minBlobSize = Math.max(2, Math.round(w / 160));
   const blobs = findBlobs(cleaned, bp.width, bp.height, minBlobSize);
 
   // Select best blob
-  return selectBestBlob(blobs, prevDetection, scaleX, scaleY);
+  return selectBestBlob(blobs, prevDetection, fullToCanvasX, fullToCanvasY);
 }
 
 // ---- MAIN DETECTION PIPELINE ----
@@ -354,14 +466,14 @@ function detectBall(profile, ballId, fullW, fullH) {
   lowCanvas.width = 160;
   lowCanvas.height = Math.round(fullH * (160 / fullW));
   lowCtx.drawImage(mainCanvas, 0, 0, lowCanvas.width, lowCanvas.height);
-  const lowBlob = detectAtScale(lowCanvas, lowCtx, profile, prev, 160);
+  const lowBlob = detectAtScale(lowCanvas, lowCtx, profile, prev, fullW, fullH);
 
   if (!lowBlob) {
     // Scale 2: Medium res (320px) — catches smaller balls
     medCanvas.width = 320;
     medCanvas.height = Math.round(fullH * (320 / fullW));
     medCtx.drawImage(mainCanvas, 0, 0, medCanvas.width, medCanvas.height);
-    const medBlob = detectAtScale(medCanvas, medCtx, profile, prev, 320);
+    const medBlob = detectAtScale(medCanvas, medCtx, profile, prev, fullW, fullH);
 
     if (!medBlob) return null;
 
@@ -408,7 +520,7 @@ function refineDetection(blob, scale, fullW, fullH, profile, ballId) {
       x: fullX,
       y: fullY,
       pixelDiameter: estDiam,
-      confidence: 0.3
+      confidence: 0.15
     };
     lastDetections[ballId] = result;
     return result;
@@ -430,7 +542,7 @@ function refineDetection(blob, scale, fullW, fullH, profile, ballId) {
   const result = {
     x: cropX + best.cx,
     y: cropY + best.cy,
-    pixelDiameter: best.diameter,
+    pixelDiameter: refineBlobDiameterFromMask(cleaned, bp.width, bp.height, best),
     confidence: confidence
   };
 

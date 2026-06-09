@@ -7,7 +7,7 @@ export const G = 9.81;
 // kh ≈ 0.63 corresponds to h/λ ≈ 0.10 (e.g. ~5.6 m for a 6 s wave).
 export const Z_S = 0.63;
 
-// Precomputed reference values at z_s = π
+// Precomputed reference values at z_s = 0.63
 // n(z) = 0.5 * (1 + 2z / sinh(2z))
 export const N_S =
   0.5 * (1 + (2 * Z_S) / Math.sinh(2 * Z_S));

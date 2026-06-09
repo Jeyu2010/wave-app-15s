@@ -2,6 +2,50 @@ import { View, Text, ScrollView, StyleSheet, Pressable } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { computeDepth } from "../lib/depthSolver";
 
+type PointComponent = {
+  period: number;
+  amplitude: number;
+  refAmplitude?: number;
+  weight?: number;
+  confidence?: number;
+};
+
+type MeasurementPoint = {
+  distance: number;
+  amplitude: number;
+  period?: number;
+  periodConf?: number;
+  components?: PointComponent[];
+};
+
+type MeasurementDebug = {
+  camera?: string;
+  selectedLens?: string;
+  zoomFactor?: number;
+  previewZoom?: number;
+  focalPx?: number;
+  focalSource?: string;
+  referenceDiameterPx?: number;
+  referencePitchDeg?: number;
+  referenceRollDeg?: number;
+  acceptedFrames?: number;
+  lowConfidenceRejected?: number;
+  sensorSamples?: number;
+};
+
+function weightedMedian(
+  items: { value: number; weight: number }[]
+): number {
+  const sorted = [...items].sort((a, b) => a.value - b.value);
+  const totalWeight = sorted.reduce((sum, item) => sum + item.weight, 0);
+  let running = 0;
+  for (const item of sorted) {
+    running += item.weight;
+    if (running >= totalWeight / 2) return item.value;
+  }
+  return sorted[sorted.length - 1]?.value ?? NaN;
+}
+
 export default function ResultsScreen() {
   const router = useRouter();
   const params = useLocalSearchParams();
@@ -11,12 +55,16 @@ export default function ResultsScreen() {
   const TconfRaw = params.Tconf as string | undefined;
   const Tconf =
     TconfRaw !== undefined ? parseFloat(TconfRaw) : NaN;
-  const points: {
-    distance: number;
-    amplitude: number;
-    period?: number;
-    periodConf?: number;
-  }[] = JSON.parse(params.points as string);
+  const points: MeasurementPoint[] = JSON.parse(params.points as string);
+  let debug: MeasurementDebug | null = null;
+  try {
+    debug =
+      typeof params.debug === "string"
+        ? JSON.parse(params.debug)
+        : null;
+  } catch {
+    debug = null;
+  }
 
   const confBadge = !isNaN(Tconf)
     ? Tconf >= 0.7
@@ -26,9 +74,56 @@ export default function ResultsScreen() {
       : { label: "low",  color: "#e24b4a" }
     : null;
 
-  // Compute depths — each segment uses its own fitted period.
+  // Compute depths. New recordings carry locked spectral components; old
+  // payloads fall back to the single-period path.
   const results = points
     .map((pt) => {
+      const componentDepths = (pt.components ?? [])
+        .map((component) => {
+          try {
+            const depth = computeDepth(
+              component.period,
+              component.refAmplitude ?? As,
+              component.amplitude
+            );
+            return {
+              depth,
+              period: component.period,
+              weight: Math.max(0.001, component.weight ?? 1),
+            };
+          } catch {
+            return null;
+          }
+        })
+        .filter(
+          (
+            item
+          ): item is { depth: number; period: number; weight: number } =>
+            item !== null && isFinite(item.depth)
+        );
+
+      if (componentDepths.length > 0) {
+        const depth = weightedMedian(
+          componentDepths.map((item) => ({
+            value: item.depth,
+            weight: item.weight,
+          }))
+        );
+        const minDepth = Math.min(...componentDepths.map((item) => item.depth));
+        const maxDepth = Math.max(...componentDepths.map((item) => item.depth));
+        const disagreement =
+          componentDepths.length > 1 && depth > 0
+            ? (maxDepth - minDepth) / depth
+            : 0;
+        return {
+          distance: pt.distance,
+          amplitude: pt.amplitude,
+          period: pt.period ?? componentDepths[0].period,
+          depth: Math.round(depth * 100) / 100,
+          mixed: disagreement > 0.35,
+        };
+      }
+
       const tForSeg = pt.period ?? T;
       try {
         const depth = computeDepth(tForSeg, As, pt.amplitude);
@@ -37,6 +132,7 @@ export default function ResultsScreen() {
           amplitude: pt.amplitude,
           period: tForSeg,
           depth: Math.round(depth * 100) / 100,
+          mixed: false,
         };
       } catch {
         return {
@@ -44,6 +140,7 @@ export default function ResultsScreen() {
           amplitude: pt.amplitude,
           period: tForSeg,
           depth: NaN,
+          mixed: false,
         };
       }
     })
@@ -55,6 +152,7 @@ export default function ResultsScreen() {
     validResults.length > 0
       ? Math.max(...validResults.map((r) => r.depth))
       : 1;
+  const mixedCount = results.filter((r) => r.mixed).length;
 
   return (
     <ScrollView style={styles.container}>
@@ -81,6 +179,42 @@ export default function ResultsScreen() {
         )}
       </View>
 
+      {debug && (
+        <View style={styles.debugCard}>
+          <Text style={styles.debugTitle}>Measurement diagnostics</Text>
+          <Text style={styles.debugText}>
+            Camera: {debug.camera ?? "unknown"} · Zoom:{" "}
+            {debug.zoomFactor ?? "?"}x
+          </Text>
+          <Text style={styles.debugText}>
+            Focal: {debug.focalPx ?? "?"} px · {debug.focalSource ?? "unknown"}
+          </Text>
+          <Text style={styles.debugText}>
+            Ball: {debug.referenceDiameterPx ?? "?"} px · Frames:{" "}
+            {debug.acceptedFrames ?? "?"} used
+            {debug.lowConfidenceRejected !== undefined
+              ? " / " + debug.lowConfidenceRejected + " rejected"
+              : ""}
+          </Text>
+          <Text style={styles.debugText}>
+            Tilt: pitch {debug.referencePitchDeg ?? "?"}° · roll{" "}
+            {debug.referenceRollDeg ?? "?"}° · sensors{" "}
+            {debug.sensorSamples ?? 0}
+          </Text>
+        </View>
+      )}
+
+      {mixedCount > 0 && (
+        <View style={styles.warningCard}>
+          <Text style={styles.warningTitle}>Mixed waves detected</Text>
+          <Text style={styles.warningText}>
+            Multiple wave periods gave different depths in {mixedCount} segment
+            {mixedCount === 1 ? "" : "s"}. Treat those estimates as lower
+            confidence.
+          </Text>
+        </View>
+      )}
+
       {/* Data Table */}
       <View style={styles.table}>
         <View style={styles.headerRow}>
@@ -103,6 +237,7 @@ export default function ResultsScreen() {
             </Text>
             <Text style={[styles.dataCell, { flex: 0.9 }]}>
               {r.period.toFixed(2)}
+              {r.mixed ? " mix" : ""}
             </Text>
             <Text style={[styles.dataCell, { flex: 1 }]}>
               {r.amplitude}
@@ -225,6 +360,44 @@ const styles = StyleSheet.create({
     color: "#fff",
     fontSize: 11,
     fontWeight: "700",
+  },
+  warningCard: {
+    backgroundColor: "rgba(239,159,39,0.12)",
+    borderColor: "rgba(239,159,39,0.5)",
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: 12,
+    marginBottom: 18,
+  },
+  warningTitle: {
+    color: "#f3b75f",
+    fontSize: 14,
+    fontWeight: "700",
+    marginBottom: 4,
+  },
+  warningText: {
+    color: "#d8c5a3",
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  debugCard: {
+    backgroundColor: "#0e1825",
+    borderColor: "#1e2d42",
+    borderWidth: 1,
+    borderRadius: 10,
+    padding: 12,
+    marginBottom: 18,
+  },
+  debugTitle: {
+    color: "#c8d6e5",
+    fontSize: 14,
+    fontWeight: "700",
+    marginBottom: 6,
+  },
+  debugText: {
+    color: "#7a8ba3",
+    fontSize: 12,
+    lineHeight: 18,
   },
   table: {
     borderRadius: 10,

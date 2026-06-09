@@ -1,5 +1,7 @@
 import {
+  estimateDominantPeriods,
   fitSine,
+  fitMultiSineAtFrequencies,
   fitSineAtFrequency,
   pixelToReal,
 } from "../signalAnalysis";
@@ -64,6 +66,22 @@ describe("fitSine", () => {
     expect(fit.confidence).toBeGreaterThan(0.7);
   });
 
+  test("recovers sine when frame indices start late in the video", () => {
+    const fps = 5;
+    const samples = Array.from({ length: 75 }, (_, i) => {
+      const frameIndex = 10000 + i;
+      const t = frameIndex / fps;
+      return {
+        frameIndex,
+        y: 30 * Math.sin((2 * Math.PI * t) / 6 + 0.7),
+      };
+    });
+    const fit = fitSine(samples, fps);
+    expect(Math.abs(fit.period - 6)).toBeLessThan(0.05);
+    expect(Math.abs(fit.amplitude - 30)).toBeLessThan(0.5);
+    expect(fit.confidence).toBeGreaterThan(0.99);
+  });
+
   test("pure noise → low confidence", () => {
     const rng = makeRng(7);
     const samples = makeSamples(75, 5, () => 5 * gaussian(rng));
@@ -89,6 +107,57 @@ describe("fitSineAtFrequency", () => {
     const fit = fitSineAtFrequency(samples, 5, 1 / 6);
     expect(Math.abs(fit.amplitude - 30) / 30).toBeLessThan(0.1);
     expect(fit.confidence).toBeGreaterThan(0.95);
+  });
+});
+
+describe("multi-period wave analysis", () => {
+  test("finds two dominant periods in a mixed wave signal", () => {
+    const samples = makeSamples(300, 5, (t) =>
+      30 * Math.sin((2 * Math.PI * t) / 8 + 0.2) +
+      12 * Math.sin((2 * Math.PI * t) / 4.5 - 0.6) +
+      0.1 * t
+    );
+    const components = estimateDominantPeriods(samples, 5, {
+      minPeriodSec: 3,
+      maxPeriodSec: 12,
+      maxComponents: 3,
+    });
+    expect(components.some((c) => Math.abs(c.period - 8) < 0.25)).toBe(true);
+    expect(components.some((c) => Math.abs(c.period - 4.5) < 0.25)).toBe(true);
+  });
+
+  test("recovers amplitudes for locked mixed-wave periods", () => {
+    const samples = makeSamples(300, 5, (t) =>
+      30 * Math.sin((2 * Math.PI * t) / 8 + 0.2) +
+      12 * Math.sin((2 * Math.PI * t) / 4.5 - 0.6)
+    );
+    const fit = fitMultiSineAtFrequencies(samples, 5, [1 / 8, 1 / 4.5]);
+    expect(Math.abs(fit.components[0].amplitude - 30)).toBeLessThan(0.5);
+    expect(Math.abs(fit.components[1].amplitude - 12)).toBeLessThan(0.5);
+    expect(fit.confidence).toBeGreaterThan(0.99);
+  });
+
+  test("renormalizes power shares after dropping weak peaks", () => {
+    const samples = makeSamples(300, 5, (t) =>
+      30 * Math.sin((2 * Math.PI * t) / 8 + 0.2)
+    );
+    const components = estimateDominantPeriods(samples, 5, {
+      minPeriodSec: 3,
+      maxPeriodSec: 12,
+      maxComponents: 3,
+    });
+    const totalShare = components.reduce((sum, c) => sum + c.powerShare, 0);
+    expect(totalShare).toBeCloseTo(1, 6);
+  });
+
+  test("does not invent a period for a constant signal", () => {
+    const samples = makeSamples(300, 5, () => 42);
+    const components = estimateDominantPeriods(samples, 5, {
+      minPeriodSec: 3,
+      maxPeriodSec: 12,
+      maxComponents: 3,
+    });
+    expect(components).toEqual([]);
   });
 });
 

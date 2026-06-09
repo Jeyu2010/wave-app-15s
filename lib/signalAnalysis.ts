@@ -9,12 +9,46 @@ export type SineFit = {
   confidence: number;  // R², clamped to [0, 1]
 };
 
-type Sample = { frameIndex: number; y: number };
+export type Sample = { frameIndex: number; y: number };
 
-// Partial-pivot Gaussian elimination on a 4×4 system Mβ = b.
-// M is mutated in place.
-function solve4x4(M: number[][], b: number[]): number[] {
-  const n = 4;
+export type SpectralComponent = {
+  period: number;      // seconds
+  frequency: number;   // Hz
+  amplitude: number;   // y units
+  power: number;       // amplitude²
+  powerShare: number;  // share among selected components
+  confidence: number;  // single-component R², clamped to [0, 1]
+};
+
+export type MultiSineComponentFit = {
+  period: number;      // seconds
+  frequency: number;   // Hz
+  amplitude: number;   // y units
+  phase: number;       // radians, atan2(b, a)
+};
+
+export type MultiSineFit = {
+  components: MultiSineComponentFit[];
+  offset: number;
+  drift: number;
+  fitError: number;
+  confidence: number;  // R² for the combined multi-sine fit
+};
+
+function clamp(value: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, value));
+}
+
+function sampleTimes(samples: Sample[], fps: number): number[] {
+  if (!(fps > 0) || !isFinite(fps)) {
+    throw new Error("FPS must be positive");
+  }
+  const t0 = samples[0].frameIndex / fps;
+  return samples.map((s) => s.frameIndex / fps - t0);
+}
+
+function solveLinearSystem(M: number[][], b: number[]): number[] {
+  const n = b.length;
   for (let col = 0; col < n; col++) {
     let pivot = col;
     let pivotMag = Math.abs(M[col][col]);
@@ -42,13 +76,19 @@ function solve4x4(M: number[][], b: number[]): number[] {
       b[row] -= factor * b[col];
     }
   }
-  const x = [0, 0, 0, 0];
+  const x = new Array(n).fill(0);
   for (let row = n - 1; row >= 0; row--) {
     let sum = b[row];
     for (let k = row + 1; k < n; k++) sum -= M[row][k] * x[k];
     x[row] = sum / M[row][row];
   }
   return x;
+}
+
+// Partial-pivot Gaussian elimination on a 4×4 system Mβ = b.
+// M is mutated in place.
+function solve4x4(M: number[][], b: number[]): number[] {
+  return solveLinearSystem(M, b);
 }
 
 // Solve y(t) = C + D·t + a·sin(2πft) + b·cos(2πft) for fixed f.
@@ -153,22 +193,28 @@ export function fitSine(
   const minPeriodSec = opts?.minPeriodSec ?? 1.5;
   const maxPeriodSec = opts?.maxPeriodSec ?? 20;
   const coarseStepSec = opts?.coarseStepSec ?? 0.1;
+  if (!(minPeriodSec > 0) || !(maxPeriodSec > minPeriodSec)) {
+    throw new Error("Invalid period search range");
+  }
+  if (!(coarseStepSec > 0)) {
+    throw new Error("Period search step must be positive");
+  }
 
-  const ts = samples.map((s) => s.frameIndex / fps);
+  const ts = sampleTimes(samples, fps);
   const ys = samples.map((s) => s.y);
 
   // Coarse sweep over candidate periods, tracked by index so the
   // parabolic refinement step can read neighbors directly.
   const steps = Math.max(
     1,
-    Math.round((maxPeriodSec - minPeriodSec) / coarseStepSec)
+    Math.ceil((maxPeriodSec - minPeriodSec) / coarseStepSec)
   );
   const sseByStep: number[] = new Array(steps + 1).fill(Infinity);
   let bestStep = 0;
   let bestSse = Infinity;
 
   for (let k = 0; k <= steps; k++) {
-    const T = minPeriodSec + k * coarseStepSec;
+    const T = Math.min(maxPeriodSec, minPeriodSec + k * coarseStepSec);
     const f = 1 / T;
     try {
       const sol = solveAtFrequency(ts, ys, f);
@@ -186,7 +232,7 @@ export function fitSine(
     throw new Error("Sine fit: no valid frequency in search range");
   }
 
-  const bestT = minPeriodSec + bestStep * coarseStepSec;
+  const bestT = Math.min(maxPeriodSec, minPeriodSec + bestStep * coarseStepSec);
 
   // Parabolic refinement around the discrete best period (only if we
   // have valid neighbors on both sides).
@@ -196,8 +242,12 @@ export function fitSine(
     const sseHi = sseByStep[bestStep + 1];
     const denom = sseLo - 2 * bestSse + sseHi;
     if (isFinite(sseLo) && isFinite(sseHi) && denom > 1e-12) {
-      const offset = (0.5 * (sseLo - sseHi)) / denom;
-      refinedT = bestT + offset * coarseStepSec;
+      const offset = clamp((0.5 * (sseLo - sseHi)) / denom, -1, 1);
+      refinedT = clamp(
+        bestT + offset * coarseStepSec,
+        minPeriodSec,
+        maxPeriodSec
+      );
     }
   }
 
@@ -226,7 +276,7 @@ export function fitSineAtFrequency(
   if (!(frequency > 0)) {
     throw new Error("Frequency must be positive");
   }
-  const ts = samples.map((s) => s.frameIndex / fps);
+  const ts = sampleTimes(samples, fps);
   const ys = samples.map((s) => s.y);
   const sol = solveAtFrequency(ts, ys, frequency);
   return fromSolution(
@@ -239,6 +289,205 @@ export function fitSineAtFrequency(
     ts.length,
     frequency
   );
+}
+
+export function estimateDominantPeriods(
+  samples: Sample[],
+  fps: number,
+  opts?: {
+    minPeriodSec?: number;
+    maxPeriodSec?: number;
+    coarseStepSec?: number;
+    maxComponents?: number;
+    minAbsoluteSeparationSec?: number;
+    minRelativeSeparation?: number;
+    minPowerShare?: number;
+    minConfidence?: number;
+  }
+): SpectralComponent[] {
+  if (samples.length < 6) {
+    throw new Error("Period spectrum needs at least 6 data points");
+  }
+
+  const minPeriodSec = opts?.minPeriodSec ?? 3;
+  const maxPeriodSec = opts?.maxPeriodSec ?? 20;
+  const coarseStepSec = opts?.coarseStepSec ?? 0.1;
+  const maxComponents = opts?.maxComponents ?? 3;
+  const minAbsoluteSeparationSec = opts?.minAbsoluteSeparationSec ?? 0.75;
+  const minRelativeSeparation = opts?.minRelativeSeparation ?? 0.15;
+  const minPowerShare = opts?.minPowerShare ?? 0.08;
+  const minConfidence = opts?.minConfidence ?? 0.1;
+  if (!(minPeriodSec > 0) || !(maxPeriodSec > minPeriodSec)) {
+    throw new Error("Invalid period search range");
+  }
+  if (!(coarseStepSec > 0)) {
+    throw new Error("Period search step must be positive");
+  }
+
+  const ts = sampleTimes(samples, fps);
+  const ys = samples.map((s) => s.y);
+  const steps = Math.max(
+    1,
+    Math.ceil((maxPeriodSec - minPeriodSec) / coarseStepSec)
+  );
+
+  const candidates: (SpectralComponent & { score: number })[] = [];
+  for (let k = 0; k <= steps; k++) {
+    const period = Math.min(maxPeriodSec, minPeriodSec + k * coarseStepSec);
+    const frequency = 1 / period;
+    try {
+      const sol = solveAtFrequency(ts, ys, frequency);
+      const fit = fromSolution(
+        sol.C,
+        sol.D,
+        sol.a,
+        sol.b,
+        sol.sse,
+        sol.sst,
+        ts.length,
+        frequency
+      );
+      const power = fit.amplitude * fit.amplitude;
+      if (power <= 1e-12 || fit.confidence < minConfidence) continue;
+      candidates.push({
+        period,
+        frequency,
+        amplitude: fit.amplitude,
+        power,
+        powerShare: 0,
+        confidence: fit.confidence,
+        score: power * fit.confidence,
+      });
+    } catch {
+      // singular at this f — skip
+    }
+  }
+
+  if (candidates.length === 0) {
+    return [];
+  }
+
+  const peaks = candidates.filter((candidate, idx) => {
+    const prev = idx > 0 ? candidates[idx - 1].score : -Infinity;
+    const next =
+      idx + 1 < candidates.length ? candidates[idx + 1].score : -Infinity;
+    return candidate.score >= prev && candidate.score > next;
+  });
+  const ranked = (peaks.length > 0 ? peaks : candidates)
+    .slice()
+    .sort((a, b) => b.score - a.score);
+
+  const selected: typeof ranked = [];
+  for (const candidate of ranked) {
+    const farEnough = selected.every((component) => {
+      const minSep = Math.max(
+        minAbsoluteSeparationSec,
+        minRelativeSeparation * Math.min(candidate.period, component.period)
+      );
+      return Math.abs(candidate.period - component.period) >= minSep;
+    });
+    if (!farEnough) continue;
+    selected.push(candidate);
+    if (selected.length >= maxComponents) break;
+  }
+
+  const selectedPower = selected.reduce((sum, c) => sum + c.power, 0);
+  const kept = selected
+    .map(({ score, ...component }) => ({
+      ...component,
+      powerShare: selectedPower > 0 ? component.power / selectedPower : 0,
+    }))
+    .filter(
+      (component, idx) => idx === 0 || component.powerShare >= minPowerShare
+    );
+  const keptPower = kept.reduce((sum, c) => sum + c.power, 0);
+  return kept.map((component) => ({
+    ...component,
+    powerShare: keptPower > 0 ? component.power / keptPower : 0,
+  }));
+}
+
+export function fitMultiSineAtFrequencies(
+  samples: Sample[],
+  fps: number,
+  frequencies: number[]
+): MultiSineFit {
+  if (frequencies.length === 0) {
+    throw new Error("Multi-sine fit needs at least one frequency");
+  }
+  for (const frequency of frequencies) {
+    if (!(frequency > 0) || !isFinite(frequency)) {
+      throw new Error("Frequencies must be positive");
+    }
+  }
+
+  const paramCount = 2 + 2 * frequencies.length;
+  if (samples.length < paramCount + 1) {
+    throw new Error("Multi-sine fit needs more data points");
+  }
+
+  const ts = sampleTimes(samples, fps);
+  const ys = samples.map((s) => s.y);
+  const M: number[][] = Array.from({ length: paramCount }, () =>
+    new Array(paramCount).fill(0)
+  );
+  const rhs = new Array(paramCount).fill(0);
+
+  for (let i = 0; i < ts.length; i++) {
+    const t = ts[i];
+    const row = [1, t];
+    for (const frequency of frequencies) {
+      const omega = 2 * Math.PI * frequency;
+      row.push(Math.sin(omega * t), Math.cos(omega * t));
+    }
+
+    for (let r = 0; r < paramCount; r++) {
+      rhs[r] += row[r] * ys[i];
+      for (let c = 0; c < paramCount; c++) {
+        M[r][c] += row[r] * row[c];
+      }
+    }
+  }
+
+  const beta = solveLinearSystem(M, rhs);
+  const yMean = ys.reduce((sum, y) => sum + y, 0) / ys.length;
+  let sse = 0;
+  let sst = 0;
+
+  for (let i = 0; i < ts.length; i++) {
+    const t = ts[i];
+    let yhat = beta[0] + beta[1] * t;
+    for (let j = 0; j < frequencies.length; j++) {
+      const omega = 2 * Math.PI * frequencies[j];
+      yhat +=
+        beta[2 + 2 * j] * Math.sin(omega * t) +
+        beta[3 + 2 * j] * Math.cos(omega * t);
+    }
+    const residual = ys[i] - yhat;
+    sse += residual * residual;
+    const dy = ys[i] - yMean;
+    sst += dy * dy;
+  }
+
+  const components = frequencies.map((frequency, idx) => {
+    const a = beta[2 + 2 * idx];
+    const b = beta[3 + 2 * idx];
+    return {
+      period: 1 / frequency,
+      frequency,
+      amplitude: Math.sqrt(a * a + b * b),
+      phase: Math.atan2(b, a),
+    };
+  });
+
+  const r2 = sst > 0 ? 1 - sse / sst : 0;
+  return {
+    components,
+    offset: beta[0],
+    drift: beta[1],
+    fitError: sse / Math.max(ys.length, 1),
+    confidence: Math.max(0, Math.min(1, r2)),
+  };
 }
 
 /**

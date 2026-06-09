@@ -17,7 +17,8 @@ import {
   resetTracking,
 } from "../lib/visionEngine";
 import {
-  fitSine,
+  estimateDominantPeriods,
+  fitMultiSineAtFrequencies,
   pixelToReal,
 } from "../lib/signalAnalysis";
 import {
@@ -33,6 +34,7 @@ type MotionSample = {
   az: number;
   beta?: number;
   gamma?: number;
+  orientation?: number;
 };
 
 type Orientation = { roll: number; pitchDown: number };
@@ -76,6 +78,10 @@ export default function ProcessingScreen() {
   // this param default to 1× (main lens) for backwards compatibility.
   const lensZoomStr = params.lensZoom as string | undefined;
   const lensZoom = lensZoomStr ? parseFloat(lensZoomStr) : 1;
+  const cameraLabel = (params.cameraLabel as string | undefined) ?? "1x Wide";
+  const selectedLensName = params.selectedLens as string | undefined;
+  const previewZoomRaw = params.previewZoom as string | undefined;
+  const previewZoom = previewZoomRaw ? parseFloat(previewZoomRaw) : 0;
 
   const [status, setStatus] = useState("Preparing vision engine...");
   const [progress, setProgress] = useState(0);
@@ -118,9 +124,27 @@ export default function ProcessingScreen() {
         }
       }
 
-      // 1-pole EMA on accelerationIncludingGravity to recover a
-      // smooth gravity vector (washes out sub-second user-acceleration
-      // spikes — hand jitter, footsteps).
+      function imageGravityAxes(
+        gx: number,
+        gy: number,
+        orientation?: number
+      ): { x: number; y: number } {
+        switch (orientation) {
+          case 90:
+            return { x: gy, y: -gx };
+          case -90:
+            return { x: -gy, y: gx };
+          case 180:
+            return { x: -gx, y: -gy };
+          default:
+            return { x: gx, y: gy };
+        }
+      }
+
+      // 1-pole EMA on accelerationIncludingGravity to recover a smooth
+      // gravity vector. We map it into the recorded screen orientation before
+      // deriving roll/pitch, so landscape recordings do not reuse portrait
+      // axes by accident.
       const motionAngles: { t: number; roll: number; pitchDown: number }[] = [];
       if (motionRaw.length > 0) {
         let gx = motionRaw[0].ax;
@@ -135,22 +159,9 @@ export default function ProcessingScreen() {
           gy += alpha * (s.ay - gy);
           gz += alpha * (s.az - gz);
 
-          // Prefer OS-fused Euler angles when present (already smoothed
-          // by the platform); fall back to filtered gravity.
-          let roll: number;
-          let pitchDown: number;
-          if (
-            s.beta !== undefined &&
-            s.gamma !== undefined &&
-            isFinite(s.beta) &&
-            isFinite(s.gamma)
-          ) {
-            roll = s.gamma;
-            pitchDown = -s.beta + Math.PI / 2;
-          } else {
-            roll = Math.atan2(gx, -gy);
-            pitchDown = Math.atan2(-gz, -gy);
-          }
+          const imageG = imageGravityAxes(gx, gy, s.orientation);
+          const roll = Math.atan2(imageG.x, -imageG.y);
+          const pitchDown = Math.atan2(-gz, -imageG.y);
           motionAngles.push({ t: s.t, roll, pitchDown });
         }
       }
@@ -215,9 +226,10 @@ export default function ProcessingScreen() {
 
       let imageWidth = 0;
       let imageHeight = 0;
-      // `frameIndex` is the original time-grid position (idx * 200 ms),
-      // preserved across extraction failures so motion-correction lookups
-      // and segment boundaries don't skew when individual thumbnails fail.
+      // `frameIndex` is the original time-grid position
+      // (idx * FRAME_INTERVAL_MS), preserved across extraction failures so
+      // motion-correction lookups and segment boundaries don't skew when
+      // individual thumbnails fail.
       const extracted: { uri: string; frameIndex: number }[] = [];
       let extractionDone = false;
 
@@ -290,6 +302,7 @@ export default function ProcessingScreen() {
       let cx = 0;
       let cy = 0;
       let focalPx = DEFAULT_FOCAL_LENGTH_PX;
+      let focalSourceLabel = "Default focal length";
 
       const allTracking: TrackingData[] = balls.map((b) => ({
         ballId: b.id,
@@ -389,13 +402,14 @@ export default function ProcessingScreen() {
           lensZoom
         );
         focalPx = fl.focalPx;
-        const sourceLabel =
+        focalSourceLabel =
           fl.source === "device"
             ? "Calibrated from device profile"
             : "Using default calibration — may be inaccurate";
-        setStatus(sourceLabel);
+        setStatus(focalSourceLabel);
       } else {
         focalPx = DEFAULT_FOCAL_LENGTH_PX;
+        focalSourceLabel = "Using default calibration — may be inaccurate";
       }
 
       setTrackingResults(allTracking);
@@ -423,11 +437,10 @@ export default function ProcessingScreen() {
       }
       setStatus(statsMsg);
 
-      // PHASE 3: Per-segment analysis. The video is sliced into
-      // back-to-back 15 s windows by frameIndex; each window runs the
-      // same full sine fit + distance computation. Segment 1 acts as
-      // the deep-water reference (its amplitude = As, its period = T)
-      // and downstream depth solving uses that single T for every row.
+      // PHASE 3: Per-segment analysis. The video is sliced into configured
+      // segment windows by frameIndex; each window fits amplitudes at the
+      // globally selected component periods. Segment 1 acts as the reference
+      // amplitude for each component downstream.
       setPhase("computing");
       setStatus("Analyzing segments...");
       setProgress(85);
@@ -472,14 +485,15 @@ export default function ProcessingScreen() {
         return;
       }
 
-      // Drop low-confidence detections before any analysis. The detector's
-      // confidence (visionEngine.ts: circularity × aspectRatio × min(area/100, 1))
-      // floors at 0.3 for fallback frames. 0.2 keeps fallback frames AND
-      // small/distant balls whose low pixel-area drives confidence down.
+      // Drop low-confidence detections before any analysis. Refine fallback
+      // frames are deliberately below this cutoff so approximate low-res
+      // diameters do not bias distance.
       const MIN_CONFIDENCE = 0.2;
+      const framesAfterTrim = primary.frames.length;
       primary.frames = primary.frames.filter(
         (f) => f.confidence >= MIN_CONFIDENCE
       );
+      const lowConfidenceRejected = framesAfterTrim - primary.frames.length;
       if (primary.frames.length === 0) {
         setPhase("error");
         setStatus(
@@ -511,7 +525,7 @@ export default function ProcessingScreen() {
 
       // 5-frame centered median on yCorrected — kills single-frame
       // tracker glitches before they leak into the sine fit. At 10 FPS
-      // a 5-frame window is ~500 ms, narrow vs. typical 2–3 s wave periods.
+      // a 5-frame window is ~500 ms, narrow vs. typical 3+ s wave periods.
       const yMedian = (xs: number[]): number => {
         const s = [...xs].sort((a, b) => a - b);
         return s[Math.floor(s.length / 2)];
@@ -522,7 +536,7 @@ export default function ProcessingScreen() {
         return yMedian(yCorrected.slice(lo, hi));
       });
 
-      // 5-frame median pixel-diameter smoothing — same idea, suppresses
+      // 9-frame median pixel-diameter smoothing — same idea, suppresses
       // specular-highlight / morphology glitches before distance solve.
       const smoothedPixD: number[] = primary.frames.map((_, idx) => {
         const lo = Math.max(0, idx - SMOOTHING_RADIUS);
@@ -532,12 +546,61 @@ export default function ProcessingScreen() {
         );
       });
 
+      const referenceDiameterCandidates = primary.frames
+        .map((frame, idx) => ({ frame, diameter: smoothedPixD[idx] }))
+        .filter(({ frame }) => frame.frameIndex < SEGMENT_FRAMES)
+        .map(({ diameter }) => diameter);
+      const referenceDiameterPx = median(
+        referenceDiameterCandidates.length >= 6
+          ? referenceDiameterCandidates
+          : smoothedPixD
+      );
+
+      const spectrumSamples = primary.frames.map((frame, idx) => ({
+        frameIndex: frame.frameIndex,
+        y: ySmoothed[idx],
+      }));
+      let spectralComponents: ReturnType<typeof estimateDominantPeriods>;
+      try {
+        spectralComponents = estimateDominantPeriods(spectrumSamples, FPS, {
+          minPeriodSec: 3,
+          maxPeriodSec: 20,
+          coarseStepSec: 0.1,
+          maxComponents: 3,
+        });
+      } catch {
+        setPhase("error");
+        setStatus(
+          "Could not identify stable wave periods. Try a longer, steadier recording."
+        );
+        return;
+      }
+      if (spectralComponents.length === 0) {
+        setPhase("error");
+        setStatus(
+          "No usable wave periods found. Try recording clearer wave motion."
+        );
+        return;
+      }
+      const componentFrequencies = spectralComponents.map((c) => c.frequency);
+
+      type SegmentComponent = {
+        period: number;
+        amplitudeM: number;
+        weight: number;
+        confidence: number;
+      };
       type Segment = {
         period: number;
         periodConf: number;
         amplitudeM: number;
         distanceM: number;
         frameIndex: number;
+        medPixD: number;
+        acceptedFrames: number;
+        pitchDeg: number;
+        rollDeg: number;
+        components: SegmentComponent[];
       };
       const segments: Segment[] = [];
 
@@ -573,14 +636,17 @@ export default function ProcessingScreen() {
         );
         if (filteredIdxs.length < SEGMENT_FRAMES * 0.3) continue;
 
+        const segmentSamples = filteredIdxs.map((i) => ({
+          frameIndex: primary.frames[i].frameIndex,
+          y: ySmoothed[i],
+        }));
+
         let fit;
         try {
-          fit = fitSine(
-            filteredIdxs.map((i) => ({
-              frameIndex: primary.frames[i].frameIndex,
-              y: ySmoothed[i],
-            })),
-            FPS
+          fit = fitMultiSineAtFrequencies(
+            segmentSamples,
+            FPS,
+            componentFrequencies
           );
         } catch {
           continue;
@@ -592,23 +658,36 @@ export default function ProcessingScreen() {
           filteredIdxs.map((i) => primary.frames[i].frameIndex)
         );
 
-        const ampPixWorld =
-          fit.amplitude / Math.max(0.0001, Math.cos(angles.pitchDown));
-        const amplitudeM = pixelToReal(
-          ampPixWorld,
-          medPixD,
-          primaryBall.diameter
-        );
+        const pitchScale = Math.max(0.0001, Math.cos(angles.pitchDown));
+        const components = fit.components.map((component, idx) => {
+          const ampPixWorld = component.amplitude / pitchScale;
+          return {
+            period: spectralComponents[idx].period,
+            amplitudeM: pixelToReal(
+              ampPixWorld,
+              medPixD,
+              primaryBall.diameter
+            ),
+            weight: spectralComponents[idx].powerShare,
+            confidence: fit.confidence,
+          };
+        });
+        const amplitudeM = components[0]?.amplitudeM ?? 0;
 
         const rayPitch = angles.pitchDown + Math.atan((medY - cy) / focalPx);
         const distanceM = distAt(medPixD) * Math.cos(rayPitch);
 
         segments.push({
-          period: fit.period,
-          periodConf: fit.confidence,
+          period: spectralComponents[0].period,
+          periodConf: fit.confidence * spectralComponents[0].powerShare,
           amplitudeM,
           distanceM,
           frameIndex: primary.frames[filteredIdxs[0]].frameIndex,
+          medPixD,
+          acceptedFrames: filteredIdxs.length,
+          pitchDeg: (angles.pitchDown * 180) / Math.PI,
+          rollDeg: (angles.roll * 180) / Math.PI,
+          components,
         });
       }
 
@@ -616,36 +695,89 @@ export default function ProcessingScreen() {
         setPhase("error");
         setStatus(
           primaryBall.colorName +
-            " ball not seen often enough in any 15 s window. Try a longer or clearer recording."
+            " ball not seen often enough in any " +
+            SEGMENT_SEC +
+            " s window. Try a longer or clearer recording."
         );
         return;
       }
 
       setProgress(95);
 
-      // Segment 1 is the deep-water reference: T and As come from it,
+      // Segment 1 is the offshore/reference window: T and As come from it,
       // and shoaling distances are reported relative to its anchor.
       const period = segments[0].period;
       const periodConfidence = segments[0].periodConf;
       const refAmp = segments[0].amplitudeM;
       const anchorDist = segments[0].distanceM;
+      const referenceSegment = segments[0];
 
+      const referenceComponents = segments[0].components;
       const points = segments.map((s) => ({
         distance: Math.round((anchorDist - s.distanceM) * 10) / 10,
         amplitude: s.amplitudeM,
         period: s.period,
         periodConf: s.periodConf,
+        components: s.components.map((component, idx) => ({
+          period: component.period,
+          amplitude: component.amplitudeM,
+          refAmplitude:
+            referenceComponents[idx]?.amplitudeM ?? component.amplitudeM,
+          weight: component.weight,
+          confidence: component.confidence,
+        })),
       }));
 
+      const componentSummary = spectralComponents
+        .map(
+          (component) =>
+            component.period.toFixed(1) +
+            "s " +
+            (component.powerShare * 100).toFixed(0) +
+            "%"
+        )
+        .join(", ");
+      const debug = {
+        camera: cameraLabel,
+        selectedLens: selectedLensName ?? "default",
+        zoomFactor: lensZoom,
+        previewZoom: isFinite(previewZoom) ? previewZoom : 0,
+        focalPx: Math.round(focalPx),
+        focalSource: focalSourceLabel,
+        referenceDiameterPx: Math.round(referenceDiameterPx * 10) / 10,
+        referencePitchDeg:
+          Math.round(referenceSegment.pitchDeg * 10) / 10,
+        referenceRollDeg: Math.round(referenceSegment.rollDeg * 10) / 10,
+        acceptedFrames: segments.reduce(
+          (sum, segment) => sum + segment.acceptedFrames,
+          0
+        ),
+        lowConfidenceRejected,
+        sensorSamples: motionRaw.length,
+      };
       let summary =
-        "15 s segments: " + segments.length + "\n" +
+        SEGMENT_SEC + " s segments: " + segments.length + "\n" +
+        "Wave components: " +
+        componentSummary +
+        "\n" +
         "Reference (seg 1): T=" +
         period.toFixed(2) +
         "s · A=" +
         (refAmp * 100).toFixed(1) +
         "cm (conf " +
         (periodConfidence * 100).toFixed(0) +
-        "%)";
+        "%)" +
+        "\nDiagnostics: " +
+        debug.camera +
+        " · focal " +
+        debug.focalPx +
+        " px · ball " +
+        debug.referenceDiameterPx +
+        " px · tilt pitch " +
+        debug.referencePitchDeg +
+        "°, roll " +
+        debug.referenceRollDeg +
+        "°";
       for (let si = 1; si < segments.length; si++) {
         summary +=
           "\nSeg " +
@@ -677,6 +809,7 @@ export default function ProcessingScreen() {
             Tconf: periodConfidence.toFixed(3),
             As: refAmp.toFixed(4),
             points: JSON.stringify(points),
+            debug: JSON.stringify(debug),
           },
         });
       }, 2000);

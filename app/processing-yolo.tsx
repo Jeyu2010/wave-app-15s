@@ -21,7 +21,8 @@ import {
   refineInBbox,
 } from "../lib/visionEngine";
 import {
-  fitSine,
+  estimateDominantPeriods,
+  fitMultiSineAtFrequencies,
   pixelToReal,
 } from "../lib/signalAnalysis";
 import {
@@ -262,9 +263,10 @@ export default function ProcessingYoloScreen() {
 
       let imageWidth = 0;
       let imageHeight = 0;
-      // `frameIndex` is the original time-grid position (idx * 200 ms),
-      // preserved across extraction failures so motion-correction lookups
-      // and segment boundaries don't skew when individual thumbnails fail.
+      // `frameIndex` is the original time-grid position
+      // (idx * FRAME_INTERVAL_MS), preserved across extraction failures so
+      // motion-correction lookups and segment boundaries don't skew when
+      // individual thumbnails fail.
       const extracted: { uri: string; frameIndex: number }[] = [];
       let extractionDone = false;
 
@@ -584,11 +586,9 @@ export default function ProcessingYoloScreen() {
         return;
       }
 
-      // PHASE 3: Per-segment analysis. Identical to the color path —
-      // the video is sliced into back-to-back 15 s windows by frameIndex
-      // and each window runs the same full sine fit + distance solve.
-      // Segment 1 supplies the reference (T, As, anchor distance) used
-      // for every depth row downstream.
+      // PHASE 3: Per-segment analysis. Identical to the color path:
+      // segment windows fit amplitudes at the globally selected component
+      // periods, and segment 1 supplies the component reference amplitudes.
       setPhase("computing");
       setStatus("Analyzing segments...");
       setProgress(85);
@@ -632,12 +632,47 @@ export default function ProcessingYoloScreen() {
         return median(primary.frames.slice(lo, hi).map((f) => f.pixelDiameter));
       });
 
+      const spectrumSamples = primary.frames.map((frame, idx) => ({
+        frameIndex: frame.frameIndex,
+        y: ySmoothed[idx],
+      }));
+      let spectralComponents: ReturnType<typeof estimateDominantPeriods>;
+      try {
+        spectralComponents = estimateDominantPeriods(spectrumSamples, FPS, {
+          minPeriodSec: 3,
+          maxPeriodSec: 20,
+          coarseStepSec: 0.1,
+          maxComponents: 3,
+        });
+      } catch {
+        setPhase("error");
+        setStatus(
+          "Could not identify stable wave periods. Try a longer, steadier recording."
+        );
+        return;
+      }
+      if (spectralComponents.length === 0) {
+        setPhase("error");
+        setStatus(
+          "No usable wave periods found. Try recording clearer wave motion."
+        );
+        return;
+      }
+      const componentFrequencies = spectralComponents.map((c) => c.frequency);
+
+      type SegmentComponent = {
+        period: number;
+        amplitudeM: number;
+        weight: number;
+        confidence: number;
+      };
       type Segment = {
         period: number;
         periodConf: number;
         amplitudeM: number;
         distanceM: number;
         frameIndex: number;
+        components: SegmentComponent[];
       };
       const segments: Segment[] = [];
 
@@ -657,14 +692,17 @@ export default function ProcessingYoloScreen() {
         }
         if (idxs.length < SEGMENT_FRAMES * 0.6) continue;
 
+        const segmentSamples = idxs.map((i) => ({
+          frameIndex: primary.frames[i].frameIndex,
+          y: ySmoothed[i],
+        }));
+
         let fit;
         try {
-          fit = fitSine(
-            idxs.map((i) => ({
-              frameIndex: primary.frames[i].frameIndex,
-              y: ySmoothed[i],
-            })),
-            FPS
+          fit = fitMultiSineAtFrequencies(
+            segmentSamples,
+            FPS,
+            componentFrequencies
           );
         } catch {
           continue;
@@ -676,23 +714,32 @@ export default function ProcessingYoloScreen() {
           idxs.map((i) => primary.frames[i].frameIndex)
         );
 
-        const ampPixWorld =
-          fit.amplitude / Math.max(0.0001, Math.cos(angles.pitchDown));
-        const amplitudeM = pixelToReal(
-          ampPixWorld,
-          medPixD,
-          primaryBall.diameter
-        );
+        const pitchScale = Math.max(0.0001, Math.cos(angles.pitchDown));
+        const components = fit.components.map((component, idx) => {
+          const ampPixWorld = component.amplitude / pitchScale;
+          return {
+            period: spectralComponents[idx].period,
+            amplitudeM: pixelToReal(
+              ampPixWorld,
+              medPixD,
+              primaryBall.diameter
+            ),
+            weight: spectralComponents[idx].powerShare,
+            confidence: fit.confidence,
+          };
+        });
+        const amplitudeM = components[0]?.amplitudeM ?? 0;
 
         const rayPitch = angles.pitchDown + Math.atan((medY - cy) / focalPx);
         const distanceM = distAt(medPixD) * Math.cos(rayPitch);
 
         segments.push({
-          period: fit.period,
-          periodConf: fit.confidence,
+          period: spectralComponents[0].period,
+          periodConf: fit.confidence * spectralComponents[0].powerShare,
           amplitudeM,
           distanceM,
           frameIndex: primary.frames[idxs[0]].frameIndex,
+          components,
         });
       }
 
@@ -700,7 +747,9 @@ export default function ProcessingYoloScreen() {
         setPhase("error");
         setStatus(
           primaryBall.colorName +
-            " ball not seen often enough in any 15 s window. Try a longer or clearer recording."
+            " ball not seen often enough in any " +
+            SEGMENT_SEC +
+            " s window. Try a longer or clearer recording."
         );
         return;
       }
@@ -712,13 +761,36 @@ export default function ProcessingYoloScreen() {
       const refAmp = segments[0].amplitudeM;
       const anchorDist = segments[0].distanceM;
 
+      const referenceComponents = segments[0].components;
       const points = segments.map((s) => ({
         distance: Math.round((anchorDist - s.distanceM) * 10) / 10,
         amplitude: s.amplitudeM,
+        period: s.period,
+        periodConf: s.periodConf,
+        components: s.components.map((component, idx) => ({
+          period: component.period,
+          amplitude: component.amplitudeM,
+          refAmplitude:
+            referenceComponents[idx]?.amplitudeM ?? component.amplitudeM,
+          weight: component.weight,
+          confidence: component.confidence,
+        })),
       }));
 
+      const componentSummary = spectralComponents
+        .map(
+          (component) =>
+            component.period.toFixed(1) +
+            "s " +
+            (component.powerShare * 100).toFixed(0) +
+            "%"
+        )
+        .join(", ");
       let summary =
-        "15 s segments: " + segments.length + "\n" +
+        SEGMENT_SEC + " s segments: " + segments.length + "\n" +
+        "Wave components: " +
+        componentSummary +
+        "\n" +
         "Reference (seg 1): T=" +
         period.toFixed(2) +
         "s · A=" +
