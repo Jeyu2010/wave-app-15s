@@ -44,8 +44,7 @@
           }
         }
       ],
-      "expo-web-browser",
-      "react-native-fast-tflite"
+      "expo-web-browser"
     ],
     "experiments": {
       "typedRoutes": true,

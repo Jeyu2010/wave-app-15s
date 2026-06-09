@@ -30,10 +30,6 @@ export default function TabLayout() {
         options={{ title: "Manual" }}
       />
       <Tabs.Screen
-        name="record2"
-        options={{ title: "Record (YOLO)", href: null }}
-      />
-      <Tabs.Screen
         name="explore"
         options={{ href: null }}
       />
