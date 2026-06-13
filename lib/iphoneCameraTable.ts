@@ -51,7 +51,32 @@ export const IPHONE_CAMERA_LUT: Record<string, CameraCalibration> = {
   "iPhone17,4": { mainFocalMM: 5.96, mainSensorWidthMM: 6.86 }, // 16 Plus
   "iPhone17,1": { mainFocalMM: 6.86, mainSensorWidthMM: 6.86 }, // 16 Pro
   "iPhone17,2": { mainFocalMM: 6.86, mainSensorWidthMM: 6.86 }, // 16 Pro Max
+  "iPhone17,5": { mainFocalMM: 5.96, mainSensorWidthMM: 6.86 }, // 16e
+
+  // iPhone 17 family (released Sept 2025)
+  "iPhone18,3": { mainFocalMM: 5.96, mainSensorWidthMM: 6.86 }, // 17 (26 mm equiv, same main as 16)
+  "iPhone18,4": { mainFocalMM: 5.96, mainSensorWidthMM: 6.86 }, // 17 Air (single 48MP main, 26 mm equiv)
+  "iPhone18,1": { mainFocalMM: 6.86, mainSensorWidthMM: 6.86 }, // 17 Pro (24 mm equiv, same main as 16 Pro)
+  "iPhone18,2": { mainFocalMM: 6.86, mainSensorWidthMM: 6.86 }, // 17 Pro Max
 };
+
+/**
+ * Average focal-to-sensor ratio across modern iPhone main wide lenses,
+ * used as a fallback when we see a modelId that *looks* like an iPhone
+ * (matches the `iPhoneN,M` shape) but isn't in the LUT yet — e.g. a brand
+ * new device family Apple released after this build.
+ *
+ * Picked as the simple mean of the LUT ratios, weighted toward the more
+ * recent families. Always better than the universal `f_px = imageWidth`
+ * assumption (which corresponds to a 53° FOV — too narrow for any iPhone
+ * main wide).
+ */
+export const IPHONE_FALLBACK_RATIO = 0.87;
+
+export function isIPhoneModelId(modelId: string | null): boolean {
+  if (!modelId) return false;
+  return /^iPhone\d+,\d+$/.test(modelId);
+}
 
 export function lookupCamera(modelId: string | null): CameraCalibration | null {
   if (!modelId) return null;

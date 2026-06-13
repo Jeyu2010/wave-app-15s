@@ -1,4 +1,8 @@
-import { lookupCamera } from "./iphoneCameraTable";
+import {
+  lookupCamera,
+  isIPhoneModelId,
+  IPHONE_FALLBACK_RATIO,
+} from "./iphoneCameraTable";
 
 // expo-device is a native module; older dev-client builds may not have
 // it compiled in. Check the Expo module registry BEFORE require() so a
@@ -40,39 +44,44 @@ export const DEFAULT_FOCAL_LENGTH_PX = 1920;
 
 export type FocalLengthResult = {
   focalPx: number;
-  source: "device" | "default";
+  source: "device" | "iphone-fallback" | "default";
 };
 
 /**
- * Resolve focal length in pixels for the captured video, trying two
- * sources in order:
- *   1. Device-model lookup table (good — fixed per-phone calibration).
- *   2. Hardcoded default scaling (safety net — matches pre-fix behavior).
- *
- * `lensZoom` is the iPhone-facing zoom factor the user filmed at
- * (0.5 for ultrawide, 1 for main, 2 / 3 for telephoto). Apparent
- * pixel size of a fixed object scales linearly with zoom, so f_px
- * scales linearly with zoom too.
+ * Resolve focal length in pixels for the captured 1× main-wide video,
+ * trying three sources in order:
+ *   1. Device-model lookup table (best — fixed per-phone calibration).
+ *   2. iPhone-family fallback (decent — modelId looks like an iPhone but
+ *      isn't in the LUT yet, e.g. a brand new release; we use the
+ *      iPhone-average ratio rather than the generic narrow-FOV default).
+ *   3. Hardcoded default scaling (last resort — non-iPhone or no device
+ *      info; matches pre-fix behavior).
  *
  * `thumbnailUri` is accepted for forward compatibility with a future
  * EXIF or video-container metadata reader, but is currently unused.
  */
 export async function getFocalLengthPx(
   _thumbnailUri: string,
-  imageWidth: number,
-  lensZoom: number = 1
+  imageWidth: number
 ): Promise<FocalLengthResult> {
-  const cal = lookupCamera(getDeviceModelId());
+  const modelId = getDeviceModelId();
+  const cal = lookupCamera(modelId);
   if (cal) {
     return {
-      focalPx:
-        (cal.mainFocalMM / cal.mainSensorWidthMM) * imageWidth * lensZoom,
+      focalPx: (cal.mainFocalMM / cal.mainSensorWidthMM) * imageWidth,
       source: "device",
     };
   }
 
+  if (isIPhoneModelId(modelId)) {
+    return {
+      focalPx: IPHONE_FALLBACK_RATIO * imageWidth,
+      source: "iphone-fallback",
+    };
+  }
+
   return {
-    focalPx: DEFAULT_FOCAL_LENGTH_PX * (imageWidth / 1920) * lensZoom,
+    focalPx: DEFAULT_FOCAL_LENGTH_PX * (imageWidth / 1920),
     source: "default",
   };
 }

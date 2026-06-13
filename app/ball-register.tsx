@@ -36,14 +36,6 @@ export default function BallRegisterScreen() {
   const webviewRef = useRef<WebView>(null);
   const scrollRef = useRef<ScrollView>(null);
 
-  // Optional caller hints — backwards-compatible defaults match the
-  // original record-tab flow.
-  const maxBalls = (() => {
-    const raw = params.maxBalls;
-    if (typeof raw !== "string") return 4;
-    const n = parseInt(raw, 10);
-    return isFinite(n) && n > 0 ? n : 4;
-  })();
   const returnTo =
     typeof params.returnTo === "string" && params.returnTo.length > 0
       ? params.returnTo
@@ -58,7 +50,7 @@ export default function BallRegisterScreen() {
     height: number;
   } | null>(null);
 
-  const [balls, setBalls] = useState<RegisteredBall[]>([]);
+  const [ball, setBall] = useState<RegisteredBall | null>(null);
   const [sensitivity, setSensitivity] = useState<'low' | 'med' | 'high'>('med');
 
   async function takePhoto() {
@@ -172,7 +164,7 @@ export default function BallRegisterScreen() {
       const colorInfo = hueToColorName(profile.huePeak);
 
       const newBall: RegisteredBall = {
-        id: balls.length + 1,
+        id: 1,
         photoUri: currentPhoto!,
         colorProfile: profile,
         colorName: colorInfo.name,
@@ -180,7 +172,7 @@ export default function BallRegisterScreen() {
         diameter: "",
       };
 
-      setBalls([...balls, newBall]);
+      setBall(newBall);
       setStep("done");
     } catch (e) {
       Alert.alert(
@@ -204,44 +196,40 @@ export default function BallRegisterScreen() {
     return { name: "Red", hex: "#e24b4a" };
   }
 
-  function updateDiameter(id: number, value: string) {
-    setBalls(balls.map((b) => (b.id === id ? { ...b, diameter: value } : b)));
+  function updateDiameter(value: string) {
+    setBall((b) => (b ? { ...b, diameter: value } : b));
   }
 
-  function removeBall(id: number) {
-    setBalls(balls.filter((b) => b.id !== id));
-  }
-
-  function addAnother() {
-    setStep("photo");
+  function retakePhoto() {
+    setBall(null);
     setCurrentPhoto(null);
     setImgDims(null);
+    setStep("photo");
   }
 
   function proceed() {
-    for (const ball of balls) {
-      const d = parseFloat(ball.diameter);
-      if (isNaN(d) || d <= 0) {
-        Alert.alert(
-          "Missing diameter",
-          "Enter the diameter for the " + ball.colorName + " ball"
-        );
-        return;
-      }
+    if (!ball) return;
+    const d = parseFloat(ball.diameter);
+    if (isNaN(d) || d <= 0) {
+      Alert.alert(
+        "Missing diameter",
+        "Enter the diameter for the " + ball.colorName + " ball"
+      );
+      return;
     }
 
     (router as any).push({
       pathname: returnTo,
       params: {
-        registeredBalls: JSON.stringify(
-          balls.map((b) => ({
-            id: b.id,
-            colorProfile: b.colorProfile,
-            colorName: b.colorName,
-            colorHex: b.colorHex,
-            diameter: parseFloat(b.diameter),
-          }))
-        ),
+        registeredBalls: JSON.stringify([
+          {
+            id: ball.id,
+            colorProfile: ball.colorProfile,
+            colorName: ball.colorName,
+            colorHex: ball.colorHex,
+            diameter: d,
+          },
+        ]),
       },
     });
   }
@@ -382,55 +370,45 @@ export default function BallRegisterScreen() {
           </View>
         )}
 
-        {balls.length > 0 && (
+        {ball && (
           <View style={styles.ballList}>
-            <Text style={styles.sectionTitle}>
-              Your balls ({balls.length})
-            </Text>
+            <Text style={styles.sectionTitle}>Your ball</Text>
 
-            {balls.map((ball) => (
-              <View key={ball.id} style={styles.ballCard}>
-                <View style={styles.ballHeader}>
-                  <View
-                    style={[
-                      styles.colorSwatch,
-                      { backgroundColor: ball.colorHex },
-                    ]}
-                  />
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.ballName}>
-                      {ball.colorName} ball
-                    </Text>
-                    <Text style={styles.ballHue}>
-                      Peak hue: {ball.colorProfile.huePeak}°
-                    </Text>
-                  </View>
-                  <Pressable onPress={() => removeBall(ball.id)}>
-                    <Text style={styles.removeBtn}>✕</Text>
-                  </Pressable>
-                </View>
-
-                <Text style={styles.fieldLabel}>Diameter (meters)</Text>
-                <TextInput
-                  style={styles.input}
-                  value={ball.diameter}
-                  onChangeText={(v) => updateDiameter(ball.id, v)}
-                  placeholder="e.g. 0.22"
-                  keyboardType="decimal-pad"
-                  placeholderTextColor="#5a7a9a"
+            <View style={styles.ballCard}>
+              <View style={styles.ballHeader}>
+                <View
+                  style={[
+                    styles.colorSwatch,
+                    { backgroundColor: ball.colorHex },
+                  ]}
                 />
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.ballName}>
+                    {ball.colorName} ball
+                  </Text>
+                  <Text style={styles.ballHue}>
+                    Peak hue: {ball.colorProfile.huePeak}°
+                  </Text>
+                </View>
+                <Pressable onPress={retakePhoto}>
+                  <Text style={styles.removeBtn}>✕</Text>
+                </Pressable>
               </View>
-            ))}
 
-            {balls.length < maxBalls && step === "done" && (
-              <Pressable onPress={addAnother} style={styles.addBtn}>
-                <Text style={styles.addTxt}>+ Register another ball</Text>
-              </Pressable>
-            )}
+              <Text style={styles.fieldLabel}>Diameter (meters)</Text>
+              <TextInput
+                style={styles.input}
+                value={ball.diameter}
+                onChangeText={updateDiameter}
+                placeholder="e.g. 0.22"
+                keyboardType="decimal-pad"
+                placeholderTextColor="#5a7a9a"
+              />
+            </View>
 
             <Pressable onPress={proceed} style={styles.nextBtn}>
               <Text style={styles.nextTxt}>
-                Next → Throw balls and record
+                Next → Throw the ball and record
               </Text>
             </Pressable>
           </View>
@@ -623,16 +601,6 @@ const styles = StyleSheet.create({
     fontSize: 15,
     color: "#e8f0fe",
   },
-  addBtn: {
-    borderWidth: 1,
-    borderColor: "#1e2d42",
-    borderStyle: "dashed",
-    borderRadius: 10,
-    padding: 14,
-    alignItems: "center",
-    marginBottom: 12,
-  },
-  addTxt: { color: "#4fc3f7", fontSize: 14, fontWeight: "500" },
   nextBtn: {
     backgroundColor: "#4fc3f7",
     borderRadius: 10,

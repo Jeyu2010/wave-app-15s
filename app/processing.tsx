@@ -56,7 +56,6 @@ type BallInfo = {
 };
 
 type TrackingData = {
-  ballId: number;
   frames: {
     frameIndex: number;
     x: number;
@@ -72,23 +71,21 @@ export default function ProcessingScreen() {
   const webviewRef = useRef<WebView>(null);
 
   const videoUri = params.videoUri as string;
-  const balls: BallInfo[] = JSON.parse(params.registeredBalls as string);
-
-  // Lens zoom the user picked at record time. Old recordings without
-  // this param default to 1× (main lens) for backwards compatibility.
-  const lensZoomStr = params.lensZoom as string | undefined;
-  const lensZoom = lensZoomStr ? parseFloat(lensZoomStr) : 1;
-  const cameraLabel = (params.cameraLabel as string | undefined) ?? "1x Wide";
-  const selectedLensName = params.selectedLens as string | undefined;
-  const previewZoomRaw = params.previewZoom as string | undefined;
-  const previewZoom = previewZoomRaw ? parseFloat(previewZoomRaw) : 0;
+  const ball: BallInfo | null = (() => {
+    try {
+      const arr: BallInfo[] = JSON.parse(params.registeredBalls as string);
+      return arr.length > 0 ? arr[0] : null;
+    } catch {
+      return null;
+    }
+  })();
 
   const [status, setStatus] = useState("Preparing vision engine...");
   const [progress, setProgress] = useState(0);
   const [phase, setPhase] = useState<string>("init");
 
   const [frames, setFrames] = useState<string[]>([]);
-  const [trackingResults, setTrackingResults] = useState<TrackingData[]>([]);
+  const [tracking, setTracking] = useState<TrackingData | null>(null);
   const [resultSummary, setResultSummary] = useState("");
   const [engineReady, setEngineReady] = useState(false);
 
@@ -111,6 +108,11 @@ export default function ProcessingScreen() {
 
   async function runPipeline() {
     try {
+      if (!ball) {
+        setPhase("error");
+        setStatus("No registered ball found. Go back and register one.");
+        return;
+      }
       // Load motion buffer if recording captured one. Empty array =
       // no correction (every helper short-circuits to ZERO_ORIENTATION).
       const motionUri = params.motionUri as string | undefined;
@@ -304,14 +306,8 @@ export default function ProcessingScreen() {
       let focalPx = DEFAULT_FOCAL_LENGTH_PX;
       let focalSourceLabel = "Default focal length";
 
-      const allTracking: TrackingData[] = balls.map((b) => ({
-        ballId: b.id,
-        frames: [],
-      }));
-      const ballProfiles = balls.map((b) => ({
-        id: b.id,
-        profile: b.colorProfile,
-      }));
+      const tracking: TrackingData = { frames: [] };
+      const ballProfiles = [{ id: ball.id, profile: ball.colorProfile }];
 
       const runTracker = async () => {
         // Reset motion prediction before the first frame.
@@ -334,16 +330,13 @@ export default function ProcessingScreen() {
             );
             for (const r of results) {
               if (r.detection) {
-                const track = allTracking.find((t) => t.ballId === r.ballId);
-                if (track) {
-                  track.frames.push({
-                    frameIndex: actualFrameIndex,
-                    x: r.detection.x,
-                    y: r.detection.y,
-                    pixelDiameter: r.detection.pixelDiameter,
-                    confidence: r.detection.confidence,
-                  });
-                }
+                tracking.frames.push({
+                  frameIndex: actualFrameIndex,
+                  x: r.detection.x,
+                  y: r.detection.y,
+                  pixelDiameter: r.detection.pixelDiameter,
+                  confidence: r.detection.confidence,
+                });
               }
             }
           } catch (e) {
@@ -367,10 +360,7 @@ export default function ProcessingScreen() {
               "Tracking " +
                 f +
                 "/" +
-                (extractionDone ? extracted.length : "…") +
-                " (" +
-                balls.length +
-                " balls)"
+                (extractionDone ? extracted.length : "…")
             );
           }
         }
@@ -396,46 +386,34 @@ export default function ProcessingScreen() {
       cx = imageWidth > 0 ? imageWidth / 2 : 0;
       cy = imageHeight > 0 ? imageHeight / 2 : 0;
       if (imageWidth > 0 && extracted.length > 0) {
-        const fl = await getFocalLengthPx(
-          extracted[0].uri,
-          imageWidth,
-          lensZoom
-        );
+        const fl = await getFocalLengthPx(extracted[0].uri, imageWidth);
         focalPx = fl.focalPx;
         focalSourceLabel =
           fl.source === "device"
             ? "Calibrated from device profile"
-            : "Using default calibration — may be inaccurate";
+            : fl.source === "iphone-fallback"
+              ? "Using iPhone-family fallback — close estimate"
+              : "Using default calibration — may be inaccurate";
         setStatus(focalSourceLabel);
       } else {
         focalPx = DEFAULT_FOCAL_LENGTH_PX;
         focalSourceLabel = "Using default calibration — may be inaccurate";
       }
 
-      setTrackingResults(allTracking);
+      setTracking(tracking);
 
-      const totalDetections = allTracking.reduce(
-        (sum, t) => sum + t.frames.length, 0
-      );
-
-      if (totalDetections === 0) {
+      if (tracking.frames.length === 0) {
         setPhase("error");
         setStatus(
-          "Could not find any balls. Make sure the ball color " +
+          "Could not find the ball. Make sure the ball color " +
           "stands out from the water and is visible in the video."
         );
         return;
       }
 
-      // Show detection stats
-      let statsMsg = "";
-      for (const track of allTracking) {
-        const ball = balls.find((b) => b.id === track.ballId);
-        if (ball) {
-          statsMsg += ball.colorName + ": " + track.frames.length + "/" + extracted.length + "  ";
-        }
-      }
-      setStatus(statsMsg);
+      setStatus(
+        ball.colorName + ": " + tracking.frames.length + "/" + extracted.length
+      );
 
       // PHASE 3: Per-segment analysis. The video is sliced into configured
       // segment windows by frameIndex; each window fits amplitudes at the
@@ -445,25 +423,13 @@ export default function ProcessingScreen() {
       setStatus("Analyzing segments...");
       setProgress(85);
 
-      // Pick the primary ball — the one with the most detections.
-      const primary = allTracking.reduce(
-        (best, t) => (t.frames.length > best.frames.length ? t : best),
-        allTracking[0]
-      );
-      const primaryBall = balls.find((b) => b.id === primary.ballId);
-      if (!primaryBall) {
-        setPhase("error");
-        setStatus("No registered ball matched the tracked frames.");
-        return;
-      }
-
       // Drop trailing static detections — expo-video-thumbnails clamps
       // past video end, so the detector sees identical phantom frames.
       {
-        let trimEnd = primary.frames.length;
+        let trimEnd = tracking.frames.length;
         while (trimEnd >= 2) {
-          const a = primary.frames[trimEnd - 1];
-          const b = primary.frames[trimEnd - 2];
+          const a = tracking.frames[trimEnd - 1];
+          const b = tracking.frames[trimEnd - 2];
           if (
             a.x === b.x &&
             a.y === b.y &&
@@ -474,12 +440,12 @@ export default function ProcessingScreen() {
             break;
           }
         }
-        primary.frames = primary.frames.slice(0, trimEnd);
+        tracking.frames = tracking.frames.slice(0, trimEnd);
       }
-      if (primary.frames.length === 0) {
+      if (tracking.frames.length === 0) {
         setPhase("error");
         setStatus(
-          primaryBall.colorName +
+          ball.colorName +
             " ball was never seen moving. Make sure the ball is in the water."
         );
         return;
@@ -489,15 +455,15 @@ export default function ProcessingScreen() {
       // frames are deliberately below this cutoff so approximate low-res
       // diameters do not bias distance.
       const MIN_CONFIDENCE = 0.2;
-      const framesAfterTrim = primary.frames.length;
-      primary.frames = primary.frames.filter(
+      const framesAfterTrim = tracking.frames.length;
+      tracking.frames = tracking.frames.filter(
         (f) => f.confidence >= MIN_CONFIDENCE
       );
-      const lowConfidenceRejected = framesAfterTrim - primary.frames.length;
-      if (primary.frames.length === 0) {
+      const lowConfidenceRejected = framesAfterTrim - tracking.frames.length;
+      if (tracking.frames.length === 0) {
         setPhase("error");
         setStatus(
-          primaryBall.colorName +
+          ball.colorName +
             " ball detections were too low-confidence. Try better lighting or a clearer ball color."
         );
         return;
@@ -510,13 +476,13 @@ export default function ProcessingScreen() {
           : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
       };
       const distAt = (pixD: number) =>
-        computeDistance(focalPx, primaryBall.diameter, pixD);
+        computeDistance(focalPx, ball.diameter, pixD);
 
       // Roll-correct each detection's (x, y) per-frame using that
       // frame's instantaneous orientation. Roll-rotation about the image
       // center mixes x into y, so it must be per-frame even though the
       // averaged roll/pitch we use elsewhere are per-window.
-      const yCorrected: number[] = primary.frames.map((f) => {
+      const yCorrected: number[] = tracking.frames.map((f) => {
         const o = orientationAt(f.frameIndex * FRAME_INTERVAL_MS);
         const dx = f.x - cx;
         const dy = f.y - cy;
@@ -538,15 +504,15 @@ export default function ProcessingScreen() {
 
       // 9-frame median pixel-diameter smoothing — same idea, suppresses
       // specular-highlight / morphology glitches before distance solve.
-      const smoothedPixD: number[] = primary.frames.map((_, idx) => {
+      const smoothedPixD: number[] = tracking.frames.map((_, idx) => {
         const lo = Math.max(0, idx - SMOOTHING_RADIUS);
-        const hi = Math.min(primary.frames.length, idx + SMOOTHING_RADIUS + 1);
+        const hi = Math.min(tracking.frames.length, idx + SMOOTHING_RADIUS + 1);
         return median(
-          primary.frames.slice(lo, hi).map((f) => f.pixelDiameter)
+          tracking.frames.slice(lo, hi).map((f) => f.pixelDiameter)
         );
       });
 
-      const referenceDiameterCandidates = primary.frames
+      const referenceDiameterCandidates = tracking.frames
         .map((frame, idx) => ({ frame, diameter: smoothedPixD[idx] }))
         .filter(({ frame }) => frame.frameIndex < SEGMENT_FRAMES)
         .map(({ diameter }) => diameter);
@@ -556,7 +522,7 @@ export default function ProcessingScreen() {
           : smoothedPixD
       );
 
-      const spectrumSamples = primary.frames.map((frame, idx) => ({
+      const spectrumSamples = tracking.frames.map((frame, idx) => ({
         frameIndex: frame.frameIndex,
         y: ySmoothed[idx],
       }));
@@ -607,8 +573,8 @@ export default function ProcessingScreen() {
       // Largest observed frameIndex bounds how many segments we walk;
       // anything past that is video that didn't track at all.
       const lastFrameIndex =
-        primary.frames.length > 0
-          ? primary.frames[primary.frames.length - 1].frameIndex
+        tracking.frames.length > 0
+          ? tracking.frames[tracking.frames.length - 1].frameIndex
           : -1;
       const numSegments = Math.floor((lastFrameIndex + 1) / SEGMENT_FRAMES);
 
@@ -616,8 +582,8 @@ export default function ProcessingScreen() {
         const lo = s * SEGMENT_FRAMES;
         const hi = (s + 1) * SEGMENT_FRAMES;
         const idxs: number[] = [];
-        for (let i = 0; i < primary.frames.length; i++) {
-          const fi = primary.frames[i].frameIndex;
+        for (let i = 0; i < tracking.frames.length; i++) {
+          const fi = tracking.frames[i].frameIndex;
           if (fi >= lo && fi < hi) idxs.push(i);
         }
         if (idxs.length < SEGMENT_FRAMES * 0.3) continue;
@@ -637,7 +603,7 @@ export default function ProcessingScreen() {
         if (filteredIdxs.length < SEGMENT_FRAMES * 0.3) continue;
 
         const segmentSamples = filteredIdxs.map((i) => ({
-          frameIndex: primary.frames[i].frameIndex,
+          frameIndex: tracking.frames[i].frameIndex,
           y: ySmoothed[i],
         }));
 
@@ -655,7 +621,7 @@ export default function ProcessingScreen() {
         const medPixD = median(filteredIdxs.map((i) => smoothedPixD[i]));
         const medY = median(filteredIdxs.map((i) => ySmoothed[i]));
         const angles = avgOrientationOverFrames(
-          filteredIdxs.map((i) => primary.frames[i].frameIndex)
+          filteredIdxs.map((i) => tracking.frames[i].frameIndex)
         );
 
         const pitchScale = Math.max(0.0001, Math.cos(angles.pitchDown));
@@ -666,7 +632,7 @@ export default function ProcessingScreen() {
             amplitudeM: pixelToReal(
               ampPixWorld,
               medPixD,
-              primaryBall.diameter
+              ball.diameter
             ),
             weight: spectralComponents[idx].powerShare,
             confidence: fit.confidence,
@@ -682,7 +648,7 @@ export default function ProcessingScreen() {
           periodConf: fit.confidence * spectralComponents[0].powerShare,
           amplitudeM,
           distanceM,
-          frameIndex: primary.frames[filteredIdxs[0]].frameIndex,
+          frameIndex: tracking.frames[filteredIdxs[0]].frameIndex,
           medPixD,
           acceptedFrames: filteredIdxs.length,
           pitchDeg: (angles.pitchDown * 180) / Math.PI,
@@ -694,7 +660,7 @@ export default function ProcessingScreen() {
       if (segments.length === 0) {
         setPhase("error");
         setStatus(
-          primaryBall.colorName +
+          ball.colorName +
             " ball not seen often enough in any " +
             SEGMENT_SEC +
             " s window. Try a longer or clearer recording."
@@ -738,10 +704,6 @@ export default function ProcessingScreen() {
         )
         .join(", ");
       const debug = {
-        camera: cameraLabel,
-        selectedLens: selectedLensName ?? "default",
-        zoomFactor: lensZoom,
-        previewZoom: isFinite(previewZoom) ? previewZoom : 0,
         focalPx: Math.round(focalPx),
         focalSource: focalSourceLabel,
         referenceDiameterPx: Math.round(referenceDiameterPx * 10) / 10,
@@ -767,9 +729,7 @@ export default function ProcessingScreen() {
         "cm (conf " +
         (periodConfidence * 100).toFixed(0) +
         "%)" +
-        "\nDiagnostics: " +
-        debug.camera +
-        " · focal " +
+        "\nDiagnostics: focal " +
         debug.focalPx +
         " px · ball " +
         debug.referenceDiameterPx +
@@ -848,7 +808,7 @@ export default function ProcessingScreen() {
             : phase === "extracting"
             ? "Extracting frames"
             : phase === "tracking"
-            ? "Tracking balls"
+            ? "Tracking ball"
             : phase === "computing"
             ? "Computing depths"
             : phase === "done"
@@ -874,24 +834,18 @@ export default function ProcessingScreen() {
           <Text style={styles.percent}>{Math.round(progress)}%</Text>
         )}
 
-        {trackingResults.length > 0 && (
+        {tracking && ball && (
           <View style={styles.statsWrap}>
-            {trackingResults.map((track) => {
-              const ball = balls.find((b) => b.id === track.ballId);
-              if (!ball) return null;
-              return (
-                <View key={track.ballId} style={styles.statRow}>
-                  <View style={[styles.statDot, { backgroundColor: ball.colorHex }]} />
-                  <Text style={styles.statName}>{ball.colorName}</Text>
-                  <Text style={styles.statCount}>
-                    {track.frames.length}/{frames.length}
-                  </Text>
-                  <Text style={[styles.statConf, track.frames.length < 4 && styles.statWarn]}>
-                    {track.frames.length >= 4 ? "✓" : "low"}
-                  </Text>
-                </View>
-              );
-            })}
+            <View style={styles.statRow}>
+              <View style={[styles.statDot, { backgroundColor: ball.colorHex }]} />
+              <Text style={styles.statName}>{ball.colorName}</Text>
+              <Text style={styles.statCount}>
+                {tracking.frames.length}/{frames.length}
+              </Text>
+              <Text style={[styles.statConf, tracking.frames.length < 4 && styles.statWarn]}>
+                {tracking.frames.length >= 4 ? "✓" : "low"}
+              </Text>
+            </View>
           </View>
         )}
 

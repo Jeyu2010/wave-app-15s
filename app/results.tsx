@@ -19,10 +19,6 @@ type MeasurementPoint = {
 };
 
 type MeasurementDebug = {
-  camera?: string;
-  selectedLens?: string;
-  zoomFactor?: number;
-  previewZoom?: number;
   focalPx?: number;
   focalSource?: string;
   referenceDiameterPx?: number;
@@ -182,10 +178,6 @@ export default function ResultsScreen() {
       {debug && (
         <View style={styles.debugCard}>
           <Text style={styles.debugTitle}>Measurement diagnostics</Text>
-          <Text style={styles.debugText}>
-            Camera: {debug.camera ?? "unknown"} · Zoom:{" "}
-            {debug.zoomFactor ?? "?"}x
-          </Text>
           <Text style={styles.debugText}>
             Focal: {debug.focalPx ?? "?"} px · {debug.focalSource ?? "unknown"}
           </Text>

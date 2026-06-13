@@ -6,13 +6,11 @@ import {
   StyleSheet,
   Alert,
   ActivityIndicator,
-  Platform,
 } from "react-native";
 import {
   CameraView,
   useCameraPermissions,
 } from "expo-camera";
-import * as ImagePicker from "expo-image-picker";
 import { useRouter, useLocalSearchParams } from "expo-router";
 import { DeviceMotion, DeviceMotionMeasurement } from "expo-sensors";
 import * as FileSystem from "expo-file-system/legacy";
@@ -26,56 +24,6 @@ type MotionSample = {
   gamma?: number;
   orientation?: number;
 };
-
-type LensZoom = "0.5" | "1" | "2" | "3";
-
-const CAMERA_CHOICES: {
-  id: LensZoom;
-  label: string;
-  zoomFactor: number;
-  iosPreviewZoom: number;
-  androidPreviewZoom: number;
-}[] = [
-  {
-    id: "0.5",
-    label: "0.5x Ultra",
-    zoomFactor: 0.5,
-    iosPreviewZoom: 0,
-    androidPreviewZoom: 0,
-  },
-  {
-    id: "1",
-    label: "1x Wide",
-    zoomFactor: 1,
-    iosPreviewZoom: 0,
-    androidPreviewZoom: 0,
-  },
-  {
-    id: "2",
-    label: "2x Zoom",
-    zoomFactor: 2,
-    iosPreviewZoom: 0.28,
-    androidPreviewZoom: 0.2,
-  },
-  {
-    id: "3",
-    label: "3x Zoom",
-    zoomFactor: 3,
-    iosPreviewZoom: 0.42,
-    androidPreviewZoom: 0.3,
-  },
-];
-
-function findLensForChoice(lenses: string[], zoom: LensZoom): string | undefined {
-  if (zoom !== "0.5") return undefined;
-  return lenses.find((lens) => lens.toLowerCase().includes("ultra"));
-}
-
-function previewZoomForChoice(choice: (typeof CAMERA_CHOICES)[number]): number {
-  return Platform.OS === "android"
-    ? choice.androidPreviewZoom
-    : choice.iosPreviewZoom;
-}
 
 export default function RecordScreen() {
   const router = useRouter();
@@ -96,14 +44,6 @@ export default function RecordScreen() {
   const hasBalls = !!registeredBalls;
 
   const [elapsedSec, setElapsedSec] = useState(0);
-  const [lensZoom, setLensZoom] = useState<LensZoom>("1");
-  const [availableLenses, setAvailableLenses] = useState<string[]>([]);
-
-  const selectedCamera =
-    CAMERA_CHOICES.find((choice) => choice.id === lensZoom) ??
-    CAMERA_CHOICES[1];
-  const selectedLens = findLensForChoice(availableLenses, lensZoom);
-  const previewZoom = previewZoomForChoice(selectedCamera);
 
   useEffect(() => {
     if (!isRecording) {
@@ -177,30 +117,6 @@ export default function RecordScreen() {
     }
   }
 
-  async function pickVideo() {
-    const result = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: ["videos"],
-      quality: 1,
-    });
-
-    if (!result.canceled && result.assets[0]) {
-      const asset = result.assets[0];
-      // Some older Expo SDK / platform builds returned seconds for video
-      // asset.duration. Anything < 1000 cannot be a usable recording in
-      // ms (< 1 s), so we treat it as seconds.
-      let durationMs: number | undefined;
-      if (
-        asset.duration != null &&
-        isFinite(asset.duration) &&
-        asset.duration > 0
-      ) {
-        durationMs =
-          asset.duration < 1000 ? asset.duration * 1000 : asset.duration;
-      }
-      goToProcessing(asset.uri, undefined, durationMs);
-    }
-  }
-
   async function toggleRecording() {
     if (!cameraRef.current) return;
 
@@ -240,8 +156,8 @@ export default function RecordScreen() {
   ) {
     if (!hasBalls) {
       Alert.alert(
-        "Register balls first",
-        "Take a photo of each ball before recording the waves"
+        "Register ball first",
+        "Take a photo of the ball before recording the waves"
       );
       return;
     }
@@ -249,11 +165,7 @@ export default function RecordScreen() {
     const navParams: Record<string, string> = {
       videoUri,
       registeredBalls: registeredBalls!,
-      lensZoom: String(selectedCamera.zoomFactor),
-      cameraLabel: selectedCamera.label,
-      previewZoom: previewZoom.toFixed(3),
     };
-    if (selectedLens) navParams.selectedLens = selectedLens;
     if (motionUri) navParams.motionUri = motionUri;
     if (videoDurationMs !== undefined && videoDurationMs > 0) {
       navParams.videoDurationMs = String(Math.round(videoDurationMs));
@@ -316,11 +228,11 @@ export default function RecordScreen() {
       <View style={styles.center}>
         <Text style={styles.setupTitle}>Before recording</Text>
         <Text style={styles.setupDesc}>
-          Take a photo of each ball so the app can recognize and track
-          it automatically in the video.
+          Take a photo of the ball so the app can recognize and track
+          it in the video.
         </Text>
         <Pressable onPress={goToRegister} style={styles.registerBtn}>
-          <Text style={styles.registerTxt}>Register balls</Text>
+          <Text style={styles.registerTxt}>Register ball</Text>
         </Pressable>
       </View>
     );
@@ -330,20 +242,10 @@ export default function RecordScreen() {
     <View style={styles.container}>
       <View style={{ flex: 1 }}>
         <CameraView
-          key={(selectedLens ?? "default") + "-" + previewZoom}
           ref={cameraRef}
           style={StyleSheet.absoluteFill}
           mode="video"
           facing="back"
-          selectedLens={selectedLens}
-          zoom={previewZoom}
-          onAvailableLensesChanged={(event) => {
-            setAvailableLenses(event.lenses);
-          }}
-          onCameraReady={async () => {
-            const lenses = await cameraRef.current?.getAvailableLensesAsync();
-            if (lenses && lenses.length > 0) setAvailableLenses(lenses);
-          }}
         />
 
         <View style={styles.topBar}>
@@ -352,52 +254,13 @@ export default function RecordScreen() {
               ? "Recording... tap stop when done"
               : "Balls are in the water — record the waves"}
           </Text>
-          <Text style={styles.ballCount}>
-            {JSON.parse(registeredBalls).length} ball(s) registered
-          </Text>
-
-          {!isRecording && (
-            <>
-              <View style={styles.lensRow}>
-                <Text style={styles.lensLabel}>Camera:</Text>
-                {CAMERA_CHOICES.map((choice) => {
-                  const selected = lensZoom === choice.id;
-                  return (
-                    <Pressable
-                      key={choice.id}
-                      onPress={() => setLensZoom(choice.id)}
-                      style={[
-                        styles.lensBtn,
-                        selected && styles.lensBtnSelected,
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.lensBtnTxt,
-                          selected && styles.lensBtnTxtSelected,
-                        ]}
-                      >
-                        {choice.label}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-              <Text style={styles.cameraHint}>
-                {selectedLens
-                  ? "Using " + selectedLens
-                  : "Using default back camera"}
-              </Text>
-            </>
-          )}
+          <Text style={styles.ballCount}>Ball registered</Text>
         </View>
 
         <View style={{ flex: 1 }} />
 
         <View style={styles.bottomBar}>
-          <Pressable onPress={pickVideo} style={styles.sideBtn}>
-            <Text style={styles.sideBtnTxt}>Gallery</Text>
-          </Pressable>
+          <View style={styles.sideBtn} />
 
           <Pressable
             onPress={toggleRecording}
@@ -478,42 +341,6 @@ const styles = StyleSheet.create({
     fontSize: 12,
     marginTop: 4,
   },
-  lensRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    marginTop: 10,
-  },
-  lensLabel: {
-    color: "#7a8ba3",
-    fontSize: 12,
-    marginRight: 4,
-  },
-  lensBtn: {
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: "#1e2d42",
-    backgroundColor: "rgba(0,0,0,0.4)",
-  },
-  lensBtnSelected: {
-    backgroundColor: "#4fc3f7",
-    borderColor: "#4fc3f7",
-  },
-  lensBtnTxt: {
-    color: "#c8d6e5",
-    fontSize: 12,
-    fontWeight: "600",
-  },
-  lensBtnTxtSelected: {
-    color: "#0a0e17",
-  },
-  cameraHint: {
-    color: "#7a8ba3",
-    fontSize: 11,
-    marginTop: 6,
-  },
   bottomBar: {
     flexDirection: "row",
     alignItems: "center",
@@ -523,7 +350,6 @@ const styles = StyleSheet.create({
     backgroundColor: "rgba(0,0,0,0.4)",
   },
   sideBtn: { width: 70, alignItems: "center" },
-  sideBtnTxt: { color: "#fff", fontSize: 13 },
   recordBtn: {
     width: 72,
     height: 72,
