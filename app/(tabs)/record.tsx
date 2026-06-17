@@ -246,6 +246,7 @@ export default function RecordScreen() {
           style={StyleSheet.absoluteFill}
           mode="video"
           facing="back"
+          mute={true}
         />
 
         <View style={styles.topBar}>

@@ -11,9 +11,12 @@
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.jeyusong2.myapp",
-      "buildNumber": "5",
+      "buildNumber": "6",
       "infoPlist": {
-        "ITSAppUsesNonExemptEncryption": false
+        "ITSAppUsesNonExemptEncryption": false,
+        "NSCameraUsageDescription": "WaveDepth uses the camera to record video of ocean waves and to photograph the colored floating balls used as size references. For example, it tracks a ball's up-and-down motion across the recorded frames to measure wave height and period and calculate water depth. All image analysis runs on your device.",
+        "NSPhotoLibraryUsageDescription": "WaveDepth accesses your photo library so you can select an existing photo of a reference ball or a previously recorded wave clip to analyze — for example, choosing a saved video of waves to calculate water depth without re-recording.",
+        "NSMotionUsageDescription": "WaveDepth uses motion and orientation data to correct for camera tilt while recording. For example, it uses the device's tilt angle to convert on-screen ball measurements into accurate wave-height and water-depth estimates."
       }
     },
     "android": {
