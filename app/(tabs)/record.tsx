@@ -6,6 +6,7 @@ import {
   StyleSheet,
   Alert,
   ActivityIndicator,
+  Linking,
 } from "react-native";
 import {
   CameraView,
@@ -190,13 +191,32 @@ export default function RecordScreen() {
   }
 
   if (!permission.granted) {
+    if (permission.canAskAgain === false) {
+      return (
+        <View style={styles.center}>
+          <Text style={styles.permText}>Camera access is off</Text>
+          <Text style={styles.permSubText}>
+            Open Settings to turn on camera access for WaveDepth.
+          </Text>
+          <Pressable
+            onPress={() => Linking.openSettings()}
+            style={styles.permBtn}
+          >
+            <Text style={styles.permBtnTxt}>Open Settings</Text>
+          </Pressable>
+        </View>
+      );
+    }
     return (
       <View style={styles.center}>
         <Text style={styles.permText}>
           Camera access is needed to record waves
         </Text>
+        <Text style={styles.permSubText}>
+          Tap Continue to allow camera access in the next prompt.
+        </Text>
         <Pressable onPress={requestPermission} style={styles.permBtn}>
-          <Text style={styles.permBtnTxt}>Grant access</Text>
+          <Text style={styles.permBtnTxt}>Continue</Text>
         </Pressable>
       </View>
     );
@@ -385,7 +405,14 @@ const styles = StyleSheet.create({
     color: "#c8d6e5",
     fontSize: 16,
     textAlign: "center",
+    marginBottom: 8,
+  },
+  permSubText: {
+    color: "#8a9ab0",
+    fontSize: 13,
+    textAlign: "center",
     marginBottom: 20,
+    paddingHorizontal: 24,
   },
   permBtn: {
     backgroundColor: "#4fc3f7",
