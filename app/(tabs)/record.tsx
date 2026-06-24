@@ -15,6 +15,7 @@ import {
 import { useRouter, useLocalSearchParams } from "expo-router";
 import { DeviceMotion, DeviceMotionMeasurement } from "expo-sensors";
 import * as FileSystem from "expo-file-system/legacy";
+import { useTranslation } from "react-i18next";
 
 type MotionSample = {
   t: number; // ms relative to recording start
@@ -29,6 +30,7 @@ type MotionSample = {
 export default function RecordScreen() {
   const router = useRouter();
   const params = useLocalSearchParams();
+  const { t } = useTranslation();
   const cameraRef = useRef<CameraView>(null);
   const [permission, requestPermission] = useCameraPermissions();
   const [isRecording, setIsRecording] = useState(false);
@@ -144,7 +146,7 @@ export default function RecordScreen() {
           motionSubRef.current = null;
           motionBufferRef.current = [];
         }
-        Alert.alert("Error", "Failed to record video");
+        Alert.alert(t("record.error_record_title"), t("record.error_record_msg"));
       }
       setIsRecording(false);
     }
@@ -157,8 +159,8 @@ export default function RecordScreen() {
   ) {
     if (!hasBalls) {
       Alert.alert(
-        "Register ball first",
-        "Take a photo of the ball before recording the waves"
+        t("record.register_first_title"),
+        t("record.register_first_msg")
       );
       return;
     }
@@ -194,15 +196,15 @@ export default function RecordScreen() {
     if (permission.canAskAgain === false) {
       return (
         <View style={styles.center}>
-          <Text style={styles.permText}>Camera access is off</Text>
+          <Text style={styles.permText}>{t("record.perm_off_title")}</Text>
           <Text style={styles.permSubText}>
-            Open Settings to turn on camera access for WaveDepth.
+            {t("record.perm_off_sub")}
           </Text>
           <Pressable
             onPress={() => Linking.openSettings()}
             style={styles.permBtn}
           >
-            <Text style={styles.permBtnTxt}>Open Settings</Text>
+            <Text style={styles.permBtnTxt}>{t("record.perm_open_settings")}</Text>
           </Pressable>
         </View>
       );
@@ -210,13 +212,13 @@ export default function RecordScreen() {
     return (
       <View style={styles.center}>
         <Text style={styles.permText}>
-          Camera access is needed to record waves
+          {t("record.perm_needed_title")}
         </Text>
         <Text style={styles.permSubText}>
-          Tap Continue to allow camera access in the next prompt.
+          {t("record.perm_needed_sub")}
         </Text>
         <Pressable onPress={requestPermission} style={styles.permBtn}>
-          <Text style={styles.permBtnTxt}>Continue</Text>
+          <Text style={styles.permBtnTxt}>{t("record.perm_continue")}</Text>
         </Pressable>
       </View>
     );
@@ -226,17 +228,15 @@ export default function RecordScreen() {
   if (sensorsAvailable === false && !sensorsAcked && hasBalls) {
     return (
       <View style={styles.center}>
-        <Text style={styles.setupTitle}>Tilt sensors not available</Text>
+        <Text style={styles.setupTitle}>{t("record.sensors_unavailable_title")}</Text>
         <Text style={styles.setupDesc}>
-          Motion sensors are not reachable, so the app cannot compensate
-          for camera tilt. Distance and amplitude will assume the camera
-          was held perfectly level.
+          {t("record.sensors_unavailable_desc")}
         </Text>
         <Pressable
           onPress={() => setSensorsAcked(true)}
           style={styles.registerBtn}
         >
-          <Text style={styles.registerTxt}>Continue without correction</Text>
+          <Text style={styles.registerTxt}>{t("record.sensors_continue")}</Text>
         </Pressable>
       </View>
     );
@@ -246,13 +246,12 @@ export default function RecordScreen() {
   if (!hasBalls) {
     return (
       <View style={styles.center}>
-        <Text style={styles.setupTitle}>Before recording</Text>
+        <Text style={styles.setupTitle}>{t("record.before_recording_title")}</Text>
         <Text style={styles.setupDesc}>
-          Take a photo of the ball so the app can recognize and track
-          it in the video.
+          {t("record.before_recording_desc")}
         </Text>
         <Pressable onPress={goToRegister} style={styles.registerBtn}>
-          <Text style={styles.registerTxt}>Register ball</Text>
+          <Text style={styles.registerTxt}>{t("record.register_ball_btn")}</Text>
         </Pressable>
       </View>
     );
@@ -272,10 +271,10 @@ export default function RecordScreen() {
         <View style={styles.topBar}>
           <Text style={styles.instruction}>
             {isRecording
-              ? "Recording... tap stop when done"
-              : "Balls are in the water — record the waves"}
+              ? t("record.recording_active")
+              : t("record.recording_ready")}
           </Text>
-          <Text style={styles.ballCount}>Ball registered</Text>
+          <Text style={styles.ballCount}>{t("record.ball_registered")}</Text>
         </View>
 
         <View style={{ flex: 1 }} />
@@ -301,7 +300,7 @@ export default function RecordScreen() {
           <View style={styles.sideBtn}>
             {isRecording && (
               <>
-                <Text style={styles.recDot}>● REC</Text>
+                <Text style={styles.recDot}>{t("record.rec_indicator")}</Text>
                 <Text style={styles.recTime}>{elapsedLabel}</Text>
               </>
             )}

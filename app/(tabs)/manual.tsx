@@ -11,6 +11,7 @@ import {
   Platform,
 } from "react-native";
 import { useRouter } from "expo-router";
+import { useTranslation } from "react-i18next";
 
 type MeasurementPoint = {
   id: number;
@@ -20,6 +21,7 @@ type MeasurementPoint = {
 
 export default function InputScreen() {
   const router = useRouter();
+  const { t } = useTranslation();
 
   const [period, setPeriod] = useState("");
   const [refAmplitude, setRefAmplitude] = useState("");
@@ -54,11 +56,11 @@ export default function InputScreen() {
     const As = parseFloat(refAmplitude);
 
     if (isNaN(T) || T <= 0) {
-      Alert.alert("Error", "Enter a valid wave period (seconds)");
+      Alert.alert(t("manual.err_title"), t("manual.err_period"));
       return;
     }
     if (isNaN(As) || As <= 0) {
-      Alert.alert("Error", "Enter a valid reference amplitude (meters)");
+      Alert.alert(t("manual.err_title"), t("manual.err_amp"));
       return;
     }
 
@@ -72,7 +74,7 @@ export default function InputScreen() {
       );
 
     if (validPoints.length === 0) {
-      Alert.alert("Error", "Add at least one valid measurement point");
+      Alert.alert(t("manual.err_title"), t("manual.err_points"));
       return;
     }
 
@@ -93,42 +95,42 @@ export default function InputScreen() {
       behavior={Platform.OS === "ios" ? "padding" : undefined}
     >
       <ScrollView style={styles.container}>
-        <Text style={styles.title}>Wave → Depth</Text>
+        <Text style={styles.title}>{t("manual.title")}</Text>
         <Text style={styles.subtitle}>
-          Enter wave measurements to estimate the seabed depth profile
+          {t("manual.subtitle")}
         </Text>
 
         {/* Wave Period */}
-        <Text style={styles.label}>Wave period T (seconds)</Text>
+        <Text style={styles.label}>{t("manual.period_label")}</Text>
         <TextInput
           style={styles.input}
           value={period}
           onChangeText={setPeriod}
-          placeholder="e.g. 8"
+          placeholder={t("manual.period_placeholder")}
           keyboardType="decimal-pad"
           placeholderTextColor="#999"
         />
 
         {/* Reference Amplitude */}
         <Text style={styles.label}>
-          Reference amplitude A_s (meters)
+          {t("manual.ref_amp_label")}
         </Text>
         <Text style={styles.hint}>
-          Wave amplitude at the start of shoaling
+          {t("manual.ref_amp_hint")}
         </Text>
         <TextInput
           style={styles.input}
           value={refAmplitude}
           onChangeText={setRefAmplitude}
-          placeholder="e.g. 0.5"
+          placeholder={t("manual.ref_amp_placeholder")}
           keyboardType="decimal-pad"
           placeholderTextColor="#999"
         />
 
         {/* Measurement Points */}
-        <Text style={styles.sectionTitle}>Measurement points</Text>
+        <Text style={styles.sectionTitle}>{t("manual.points_section_title")}</Text>
         <Text style={styles.hint}>
-          Amplitude at each point along the shoaling zone
+          {t("manual.points_hint")}
         </Text>
 
         {points.map((pt, index) => (
@@ -136,7 +138,7 @@ export default function InputScreen() {
             <Text style={styles.pointLabel}>#{index + 1}</Text>
             <View style={styles.pointInputs}>
               <View style={styles.pointField}>
-                <Text style={styles.smallLabel}>Distance (m)</Text>
+                <Text style={styles.smallLabel}>{t("manual.distance_label")}</Text>
                 <TextInput
                   style={styles.smallInput}
                   value={pt.distance}
@@ -147,7 +149,7 @@ export default function InputScreen() {
                 />
               </View>
               <View style={styles.pointField}>
-                <Text style={styles.smallLabel}>Amplitude (m)</Text>
+                <Text style={styles.smallLabel}>{t("manual.amplitude_label")}</Text>
                 <TextInput
                   style={styles.smallInput}
                   value={pt.amplitude}
@@ -170,11 +172,11 @@ export default function InputScreen() {
         ))}
 
         <Pressable onPress={addPoint} style={styles.addBtn}>
-          <Text style={styles.addTxt}>+ Add point</Text>
+          <Text style={styles.addTxt}>{t("manual.add_point")}</Text>
         </Pressable>
 
         <Pressable onPress={calculate} style={styles.calcBtn}>
-          <Text style={styles.calcTxt}>Calculate depth profile</Text>
+          <Text style={styles.calcTxt}>{t("manual.calculate")}</Text>
         </Pressable>
 
         <View style={{ height: 60 }} />

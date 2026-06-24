@@ -9,6 +9,8 @@ import * as VideoThumbnails from "expo-video-thumbnails";
 import * as FileSystem from "expo-file-system/legacy";
 import { WebView } from "react-native-webview";
 import { useLocalSearchParams, useRouter } from "expo-router";
+import { useTranslation } from "react-i18next";
+import { fmtNum } from "../src/i18n/format";
 import { ColorProfile } from "../lib/ballDetector";
 import {
   VISION_ENGINE_HTML,
@@ -68,6 +70,7 @@ type TrackingData = {
 export default function ProcessingScreen() {
   const router = useRouter();
   const params = useLocalSearchParams();
+  const { t } = useTranslation();
   const webviewRef = useRef<WebView>(null);
 
   const videoUri = params.videoUri as string;
@@ -80,7 +83,7 @@ export default function ProcessingScreen() {
     }
   })();
 
-  const [status, setStatus] = useState("Preparing vision engine...");
+  const [status, setStatus] = useState(t("processing.preparing"));
   const [progress, setProgress] = useState(0);
   const [phase, setPhase] = useState<string>("init");
 
@@ -110,9 +113,10 @@ export default function ProcessingScreen() {
     try {
       if (!ball) {
         setPhase("error");
-        setStatus("No registered ball found. Go back and register one.");
+        setStatus(t("processing.no_registered_ball"));
         return;
       }
+      const ballColor = t("ballRegister.color_" + ball.colorName);
       // Load motion buffer if recording captured one. Empty array =
       // no correction (every helper short-circuits to ZERO_ORIENTATION).
       const motionUri = params.motionUri as string | undefined;
@@ -212,7 +216,7 @@ export default function ProcessingScreen() {
       // as it lands and ships it through the WebView. Wall-clock collapses
       // from T_extract + T_track to ~max(T_extract, T_track).
       setPhase("tracking");
-      setStatus("Extracting & tracking frames...");
+      setStatus(t("processing.extracting_and_tracking"));
 
       // Cap extraction to the actual recorded length when known —
       // expo-video-thumbnails clamps past video end instead of failing,
@@ -304,7 +308,7 @@ export default function ProcessingScreen() {
       let cx = 0;
       let cy = 0;
       let focalPx = DEFAULT_FOCAL_LENGTH_PX;
-      let focalSourceLabel = "Default focal length";
+      let focalSourceLabel = t("processing.focal_default");
 
       const tracking: TrackingData = { frames: [] };
       const ballProfiles = [{ id: ball.id, profile: ball.colorProfile }];
@@ -357,10 +361,12 @@ export default function ProcessingScreen() {
               : Math.max(extracted.length, MAX_FRAMES * 0.2);
             setProgress(20 + Math.min(60, (f / denom) * 60));
             setStatus(
-              "Tracking " +
-                f +
-                "/" +
-                (extractionDone ? extracted.length : "…")
+              extractionDone
+                ? t("processing.tracking_progress", {
+                    current: f,
+                    total: extracted.length,
+                  })
+                : t("processing.tracking_progress_unknown", { current: f })
             );
           }
         }
@@ -371,7 +377,7 @@ export default function ProcessingScreen() {
       if (extracted.length < 4) {
         setPhase("error");
         setStatus(
-          "Only " + extracted.length + " frames extracted. Need a longer video."
+          t("processing.too_few_frames", { count: extracted.length })
         );
         return;
       }
@@ -390,29 +396,30 @@ export default function ProcessingScreen() {
         focalPx = fl.focalPx;
         focalSourceLabel =
           fl.source === "device"
-            ? "Calibrated from device profile"
+            ? t("processing.focal_device")
             : fl.source === "iphone-fallback"
-              ? "Using iPhone-family fallback — close estimate"
-              : "Using default calibration — may be inaccurate";
+              ? t("processing.focal_iphone_fallback")
+              : t("processing.focal_default");
         setStatus(focalSourceLabel);
       } else {
         focalPx = DEFAULT_FOCAL_LENGTH_PX;
-        focalSourceLabel = "Using default calibration — may be inaccurate";
+        focalSourceLabel = t("processing.focal_default");
       }
 
       setTracking(tracking);
 
       if (tracking.frames.length === 0) {
         setPhase("error");
-        setStatus(
-          "Could not find the ball. Make sure the ball color " +
-          "stands out from the water and is visible in the video."
-        );
+        setStatus(t("processing.ball_not_found"));
         return;
       }
 
       setStatus(
-        ball.colorName + ": " + tracking.frames.length + "/" + extracted.length
+        t("processing.ball_tracked", {
+          color: ballColor,
+          tracked: tracking.frames.length,
+          total: extracted.length,
+        })
       );
 
       // PHASE 3: Per-segment analysis. The video is sliced into configured
@@ -420,7 +427,7 @@ export default function ProcessingScreen() {
       // globally selected component periods. Segment 1 acts as the reference
       // amplitude for each component downstream.
       setPhase("computing");
-      setStatus("Analyzing segments...");
+      setStatus(t("processing.analyzing_segments"));
       setProgress(85);
 
       // Drop trailing static detections — expo-video-thumbnails clamps
@@ -445,8 +452,7 @@ export default function ProcessingScreen() {
       if (tracking.frames.length === 0) {
         setPhase("error");
         setStatus(
-          ball.colorName +
-            " ball was never seen moving. Make sure the ball is in the water."
+          t("processing.ball_not_moving", { color: ballColor })
         );
         return;
       }
@@ -463,8 +469,7 @@ export default function ProcessingScreen() {
       if (tracking.frames.length === 0) {
         setPhase("error");
         setStatus(
-          ball.colorName +
-            " ball detections were too low-confidence. Try better lighting or a clearer ball color."
+          t("processing.low_confidence", { color: ballColor })
         );
         return;
       }
@@ -536,16 +541,12 @@ export default function ProcessingScreen() {
         });
       } catch {
         setPhase("error");
-        setStatus(
-          "Could not identify stable wave periods. Try a longer, steadier recording."
-        );
+        setStatus(t("processing.no_stable_periods"));
         return;
       }
       if (spectralComponents.length === 0) {
         setPhase("error");
-        setStatus(
-          "No usable wave periods found. Try recording clearer wave motion."
-        );
+        setStatus(t("processing.no_usable_periods"));
         return;
       }
       const componentFrequencies = spectralComponents.map((c) => c.frequency);
@@ -660,10 +661,10 @@ export default function ProcessingScreen() {
       if (segments.length === 0) {
         setPhase("error");
         setStatus(
-          ball.colorName +
-            " ball not seen often enough in any " +
-            SEGMENT_SEC +
-            " s window. Try a longer or clearer recording."
+          t("processing.no_segments", {
+            color: ballColor,
+            sec: SEGMENT_SEC,
+          })
         );
         return;
       }
@@ -697,9 +698,9 @@ export default function ProcessingScreen() {
       const componentSummary = spectralComponents
         .map(
           (component) =>
-            component.period.toFixed(1) +
+            fmtNum(component.period, 1) +
             "s " +
-            (component.powerShare * 100).toFixed(0) +
+            fmtNum(component.powerShare * 100, 0) +
             "%"
         )
         .join(", ");
@@ -718,47 +719,43 @@ export default function ProcessingScreen() {
         sensorSamples: motionRaw.length,
       };
       let summary =
-        SEGMENT_SEC + " s segments: " + segments.length + "\n" +
-        "Wave components: " +
-        componentSummary +
+        t("processing.summary_segments_count", {
+          sec: SEGMENT_SEC,
+          count: segments.length,
+        }) +
         "\n" +
-        "Reference (seg 1): T=" +
-        period.toFixed(2) +
-        "s · A=" +
-        (refAmp * 100).toFixed(1) +
-        "cm (conf " +
-        (periodConfidence * 100).toFixed(0) +
-        "%)" +
-        "\nDiagnostics: focal " +
-        debug.focalPx +
-        " px · ball " +
-        debug.referenceDiameterPx +
-        " px · tilt pitch " +
-        debug.referencePitchDeg +
-        "°, roll " +
-        debug.referenceRollDeg +
-        "°";
+        t("processing.summary_components_label", { summary: componentSummary }) +
+        "\n" +
+        t("processing.summary_reference", {
+          period: fmtNum(period, 2),
+          amp: fmtNum(refAmp * 100, 1),
+          conf: fmtNum(periodConfidence * 100, 0),
+        }) +
+        "\n" +
+        t("processing.summary_diagnostics", {
+          focal: debug.focalPx,
+          ball: debug.referenceDiameterPx,
+          pitch: debug.referencePitchDeg,
+          roll: debug.referenceRollDeg,
+        });
       for (let si = 1; si < segments.length; si++) {
         summary +=
-          "\nSeg " +
-          (si + 1) +
-          ": T=" +
-          segments[si].period.toFixed(2) +
-          "s · A=" +
-          (segments[si].amplitudeM * 100).toFixed(1) +
-          "cm · Δd=" +
-          points[si].distance +
-          "m";
+          "\n" +
+          t("processing.summary_seg_row", {
+            n: si + 1,
+            period: fmtNum(segments[si].period, 2),
+            amp: fmtNum(segments[si].amplitudeM * 100, 1),
+            delta: points[si].distance,
+          });
       }
       setResultSummary(summary);
 
       setProgress(100);
       setPhase("done");
       setStatus(
-        "Done — " +
-          segments.length +
-          " segment" +
-          (segments.length === 1 ? "" : "s")
+        segments.length === 1
+          ? t("processing.done_segments_one", { count: segments.length })
+          : t("processing.done_segments_other", { count: segments.length })
       );
 
       setTimeout(() => {
@@ -775,7 +772,11 @@ export default function ProcessingScreen() {
       }, 2000);
     } catch (e) {
       setPhase("error");
-      setStatus("Error: " + (e instanceof Error ? e.message : "Unknown"));
+      setStatus(
+        t("processing.error_prefix", {
+          reason: e instanceof Error ? e.message : t("processing.unknown"),
+        })
+      );
     }
   }
 
@@ -804,16 +805,16 @@ export default function ProcessingScreen() {
 
         <Text style={styles.title}>
           {phase === "init"
-            ? "Starting engine"
+            ? t("processing.phase_init")
             : phase === "extracting"
-            ? "Extracting frames"
+            ? t("processing.phase_extracting")
             : phase === "tracking"
-            ? "Tracking ball"
+            ? t("processing.phase_tracking")
             : phase === "computing"
-            ? "Computing depths"
+            ? t("processing.phase_computing")
             : phase === "done"
-            ? "Complete!"
-            : "Error"}
+            ? t("processing.phase_done")
+            : t("processing.phase_error")}
         </Text>
 
         <Text style={styles.status}>{status}</Text>
@@ -838,12 +839,12 @@ export default function ProcessingScreen() {
           <View style={styles.statsWrap}>
             <View style={styles.statRow}>
               <View style={[styles.statDot, { backgroundColor: ball.colorHex }]} />
-              <Text style={styles.statName}>{ball.colorName}</Text>
+              <Text style={styles.statName}>{t("ballRegister.color_" + ball.colorName)}</Text>
               <Text style={styles.statCount}>
                 {tracking.frames.length}/{frames.length}
               </Text>
               <Text style={[styles.statConf, tracking.frames.length < 4 && styles.statWarn]}>
-                {tracking.frames.length >= 4 ? "✓" : "low"}
+                {tracking.frames.length >= 4 ? t("processing.stat_ok") : t("processing.stat_low")}
               </Text>
             </View>
           </View>
@@ -857,7 +858,7 @@ export default function ProcessingScreen() {
 
         {phase === "error" && (
           <Pressable onPress={() => router.back()} style={styles.retryBtn}>
-            <Text style={styles.retryTxt}>← Go back and retry</Text>
+            <Text style={styles.retryTxt}>{t("processing.retry")}</Text>
           </Pressable>
         )}
       </View>

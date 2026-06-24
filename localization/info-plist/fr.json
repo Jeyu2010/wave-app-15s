@@ -1,0 +1,4 @@
+{
+  "NSCameraUsageDescription": "WaveDepth utilise la caméra pour filmer les vagues océaniques et photographier les balles flottantes colorées qui servent de référence de taille. Par exemple, l’app suit le mouvement vertical de la balle entre les images enregistrées pour mesurer la hauteur et la période de la vague et calculer la profondeur de l’eau. Toute l’analyse d’image est effectuée sur votre appareil.",
+  "NSMotionUsageDescription": "WaveDepth utilise les données de mouvement et d’orientation pour corriger l’inclinaison de la caméra pendant l’enregistrement. Par exemple, l’angle d’inclinaison de l’appareil est utilisé pour convertir les mesures de la balle à l’écran en estimations précises de la hauteur des vagues et de la profondeur de l’eau."
+}

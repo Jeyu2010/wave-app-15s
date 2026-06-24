@@ -1,0 +1,4 @@
+{
+  "NSCameraUsageDescription": "WaveDepth usa la cámara para grabar vídeos de olas oceánicas y para fotografiar las bolas flotantes de colores que sirven como referencias de tamaño. Por ejemplo, rastrea el movimiento vertical de la bola entre los fotogramas grabados para medir la altura y el periodo de la ola y calcular la profundidad del agua. Todo el análisis de imágenes se realiza en tu dispositivo.",
+  "NSMotionUsageDescription": "WaveDepth usa los datos de movimiento y orientación para corregir la inclinación de la cámara durante la grabación. Por ejemplo, usa el ángulo de inclinación del dispositivo para convertir las mediciones de la bola en pantalla en estimaciones precisas de altura de ola y profundidad del agua."
+}

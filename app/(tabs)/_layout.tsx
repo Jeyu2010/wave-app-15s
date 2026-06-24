@@ -1,10 +1,12 @@
 import { Tabs } from "expo-router";
+import { useTranslation } from "react-i18next";
 
 export const unstable_settings = {
   initialRouteName: "index",
 };
 
 export default function TabLayout() {
+  const { t } = useTranslation();
   return (
     <Tabs
       screenOptions={{
@@ -19,15 +21,15 @@ export default function TabLayout() {
     >
       <Tabs.Screen
         name="index"
-        options={{ title: "Home" }}
+        options={{ title: t("tabs.home") }}
       />
       <Tabs.Screen
         name="record"
-        options={{ title: "Record" }}
+        options={{ title: t("tabs.record") }}
       />
       <Tabs.Screen
         name="manual"
-        options={{ title: "Manual" }}
+        options={{ title: t("tabs.manual") }}
       />
     </Tabs>
   );

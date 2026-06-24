@@ -13,6 +13,7 @@ import {
 import * as ImagePicker from "expo-image-picker";
 import { WebView } from "react-native-webview";
 import { useRouter, useLocalSearchParams, Stack } from "expo-router";
+import { useTranslation } from "react-i18next";
 import { ColorProfile } from "../lib/ballDetector";
 import {
   VISION_ENGINE_HTML,
@@ -33,6 +34,7 @@ type RegisteredBall = {
 export default function BallRegisterScreen() {
   const router = useRouter();
   const params = useLocalSearchParams();
+  const { t } = useTranslation();
   const webviewRef = useRef<WebView>(null);
   const scrollRef = useRef<ScrollView>(null);
 
@@ -71,7 +73,7 @@ export default function BallRegisterScreen() {
         setStep("loading");
       }
     } catch (e) {
-      Alert.alert("Error", "Could not take photo");
+      Alert.alert(t("ballRegister.err_title"), t("ballRegister.err_could_not_take"));
     }
   }
 
@@ -97,7 +99,7 @@ export default function BallRegisterScreen() {
         setStep("tap");
       } catch (e) {
         if (cancelled) return;
-        Alert.alert("Error", "Could not load image for analysis");
+        Alert.alert(t("ballRegister.err_title"), t("ballRegister.err_could_not_load"));
         setStep("photo");
       }
     })();
@@ -147,7 +149,10 @@ export default function BallRegisterScreen() {
 
     if (imgX < 0 || imgY < 0 || imgX > imgDims.width || imgY > imgDims.height) {
       setDetecting(false);
-      Alert.alert("Tap on the ball", "Make sure you tap directly on the ball");
+      Alert.alert(
+        t("ballRegister.err_tap_on_ball_title"),
+        t("ballRegister.err_tap_on_ball_msg")
+      );
       return;
     }
 
@@ -156,7 +161,7 @@ export default function BallRegisterScreen() {
       const profile = await sampleColor(webviewRef, imgX, imgY, 25, sensitivity);
 
       if (!profile) {
-        Alert.alert("Error", "Could not analyze color. Tap closer to the center.");
+        Alert.alert(t("ballRegister.err_title"), t("ballRegister.err_could_not_analyze"));
         setDetecting(false);
         return;
       }
@@ -176,24 +181,28 @@ export default function BallRegisterScreen() {
       setStep("done");
     } catch (e) {
       Alert.alert(
-        "Error",
-        "Color detection failed: " + (e instanceof Error ? e.message : "Unknown")
+        t("ballRegister.err_title"),
+        t("ballRegister.err_detection_failed", {
+          reason: e instanceof Error ? e.message : t("ballRegister.err_unknown"),
+        })
       );
     }
 
     setDetecting(false);
   }
 
+  // colorName is stored as a translation key suffix (e.g., "red") so the
+  // value can be re-translated at display time across screens.
   function hueToColorName(hue: number): { name: string; hex: string } {
-    if (hue <= 15 || hue >= 345) return { name: "Red", hex: "#e24b4a" };
-    if (hue <= 35) return { name: "Orange", hex: "#ef9f27" };
-    if (hue <= 65) return { name: "Yellow", hex: "#f9cb42" };
-    if (hue <= 150) return { name: "Green", hex: "#1D9E75" };
-    if (hue <= 195) return { name: "Cyan", hex: "#5dcaa5" };
-    if (hue <= 250) return { name: "Blue", hex: "#4fc3f7" };
-    if (hue <= 290) return { name: "Purple", hex: "#7f77dd" };
-    if (hue <= 345) return { name: "Pink", hex: "#d4537e" };
-    return { name: "Red", hex: "#e24b4a" };
+    if (hue <= 15 || hue >= 345) return { name: "red", hex: "#e24b4a" };
+    if (hue <= 35) return { name: "orange", hex: "#ef9f27" };
+    if (hue <= 65) return { name: "yellow", hex: "#f9cb42" };
+    if (hue <= 150) return { name: "green", hex: "#1D9E75" };
+    if (hue <= 195) return { name: "cyan", hex: "#5dcaa5" };
+    if (hue <= 250) return { name: "blue", hex: "#4fc3f7" };
+    if (hue <= 290) return { name: "purple", hex: "#7f77dd" };
+    if (hue <= 345) return { name: "pink", hex: "#d4537e" };
+    return { name: "red", hex: "#e24b4a" };
   }
 
   function updateDiameter(value: string) {
@@ -212,8 +221,10 @@ export default function BallRegisterScreen() {
     const d = parseFloat(ball.diameter);
     if (isNaN(d) || d <= 0) {
       Alert.alert(
-        "Missing diameter",
-        "Enter the diameter for the " + ball.colorName + " ball"
+        t("ballRegister.err_missing_diameter_title"),
+        t("ballRegister.err_missing_diameter_msg", {
+          color: t("ballRegister.color_" + ball.colorName),
+        })
       );
       return;
     }
@@ -264,19 +275,19 @@ export default function BallRegisterScreen() {
       >
         <View style={styles.headerRow}>
           <Pressable onPress={() => router.back()}>
-            <Text style={styles.backTxt}>← Back</Text>
+            <Text style={styles.backTxt}>{t("ballRegister.back")}</Text>
           </Pressable>
-          <Text style={styles.title}>Register ball</Text>
+          <Text style={styles.title}>{t("ballRegister.title")}</Text>
           <View style={{ width: 50 }} />
         </View>
 
         {step === "photo" && (
           <View>
             <Text style={styles.subtitle}>
-              Take a close-up photo of the ball so the app can learn its exact color
+              {t("ballRegister.subtitle_photo")}
             </Text>
             <Pressable onPress={takePhoto} style={styles.snapBtn}>
-              <Text style={styles.snapTxt}>Open camera</Text>
+              <Text style={styles.snapTxt}>{t("ballRegister.open_camera")}</Text>
             </Pressable>
           </View>
         )}
@@ -284,20 +295,20 @@ export default function BallRegisterScreen() {
         {step === "loading" && (
           <View style={styles.loadingWrap}>
             <ActivityIndicator color="#4fc3f7" size="large" />
-            <Text style={styles.loadingTxt}>Loading image for analysis...</Text>
+            <Text style={styles.loadingTxt}>{t("ballRegister.loading_image")}</Text>
           </View>
         )}
 
         {step === "tap" && currentPhoto && (
           <View>
             <Text style={styles.subtitle}>
-              Drag to pan, then tap the CENTER of the ball
+              {t("ballRegister.tap_center")}
             </Text>
             <View style={styles.sensRow}>
-              <Text style={styles.sensLabel}>Color match:</Text>
+              <Text style={styles.sensLabel}>{t("ballRegister.color_match")}</Text>
               {(['low', 'med', 'high'] as const).map((level) => {
                 const selected = sensitivity === level;
-                const label = level === 'low' ? 'Low' : level === 'med' ? 'Med' : 'High';
+                const label = t("ballRegister.sens_" + level);
                 return (
                   <Pressable
                     key={level}
@@ -331,7 +342,7 @@ export default function BallRegisterScreen() {
                       <View style={styles.detectOverlay}>
                         <ActivityIndicator color="#4fc3f7" />
                         <Text style={styles.detectTxt}>
-                          Building color histogram...
+                          {t("ballRegister.building_histogram")}
                         </Text>
                       </View>
                     )}
@@ -347,7 +358,7 @@ export default function BallRegisterScreen() {
               }}
               style={styles.retakeBtn}
             >
-              <Text style={styles.retakeTxt}>Retake photo</Text>
+              <Text style={styles.retakeTxt}>{t("ballRegister.retake_photo")}</Text>
             </Pressable>
           </View>
         )}
@@ -361,18 +372,18 @@ export default function BallRegisterScreen() {
                 resizeMode="contain"
               />
               <View style={styles.doneBadge}>
-                <Text style={styles.doneBadgeTxt}>✓ Color detected</Text>
+                <Text style={styles.doneBadgeTxt}>{t("ballRegister.color_detected_badge")}</Text>
               </View>
             </View>
             <Text style={styles.subtitle}>
-              Ball registered! Enter its diameter below.
+              {t("ballRegister.ball_registered_msg")}
             </Text>
           </View>
         )}
 
         {ball && (
           <View style={styles.ballList}>
-            <Text style={styles.sectionTitle}>Your ball</Text>
+            <Text style={styles.sectionTitle}>{t("ballRegister.your_ball")}</Text>
 
             <View style={styles.ballCard}>
               <View style={styles.ballHeader}>
@@ -384,10 +395,10 @@ export default function BallRegisterScreen() {
                 />
                 <View style={{ flex: 1 }}>
                   <Text style={styles.ballName}>
-                    {ball.colorName} ball
+                    {t("ballRegister.ball_name", { color: t("ballRegister.color_" + ball.colorName) })}
                   </Text>
                   <Text style={styles.ballHue}>
-                    Peak hue: {ball.colorProfile.huePeak}°
+                    {t("ballRegister.peak_hue", { hue: ball.colorProfile.huePeak })}
                   </Text>
                 </View>
                 <Pressable onPress={retakePhoto}>
@@ -395,12 +406,12 @@ export default function BallRegisterScreen() {
                 </Pressable>
               </View>
 
-              <Text style={styles.fieldLabel}>Diameter (meters)</Text>
+              <Text style={styles.fieldLabel}>{t("ballRegister.diameter_label")}</Text>
               <TextInput
                 style={styles.input}
                 value={ball.diameter}
                 onChangeText={updateDiameter}
-                placeholder="e.g. 0.22"
+                placeholder={t("ballRegister.diameter_placeholder")}
                 keyboardType="decimal-pad"
                 placeholderTextColor="#5a7a9a"
               />
@@ -408,7 +419,7 @@ export default function BallRegisterScreen() {
 
             <Pressable onPress={proceed} style={styles.nextBtn}>
               <Text style={styles.nextTxt}>
-                Next → Throw the ball and record
+                {t("ballRegister.next_btn")}
               </Text>
             </Pressable>
           </View>

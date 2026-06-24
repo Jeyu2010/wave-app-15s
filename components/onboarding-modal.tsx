@@ -6,11 +6,13 @@ import {
   ScrollView,
   StyleSheet,
 } from "react-native";
+import { useTranslation } from "react-i18next";
 
 import { useOnboarding } from "./onboarding-context";
 
 export function OnboardingHelpButton() {
   const { visible, open } = useOnboarding();
+  const { t } = useTranslation();
   // Hide while the guide is already open.
   if (visible) return null;
   return (
@@ -18,7 +20,7 @@ export function OnboardingHelpButton() {
       onPress={open}
       hitSlop={10}
       style={helpStyles.btn}
-      accessibilityLabel="How to use this app"
+      accessibilityLabel={t("onboarding.help_label")}
     >
       <Text style={helpStyles.txt}>?</Text>
     </Pressable>
@@ -27,6 +29,7 @@ export function OnboardingHelpButton() {
 
 export function OnboardingModal() {
   const { visible, close } = useOnboarding();
+  const { t } = useTranslation();
 
   return (
     <Modal
@@ -38,12 +41,12 @@ export function OnboardingModal() {
       <View style={styles.backdrop}>
         <View style={styles.sheet}>
           <View style={styles.header}>
-            <Text style={styles.title}>How to use WaveDepth</Text>
+            <Text style={styles.title}>{t("onboarding.title")}</Text>
             <Pressable
               onPress={close}
               hitSlop={12}
               style={styles.closeBtn}
-              accessibilityLabel="Close instructions"
+              accessibilityLabel={t("onboarding.close_label")}
             >
               <Text style={styles.closeTxt}>✕</Text>
             </Pressable>
@@ -54,84 +57,57 @@ export function OnboardingModal() {
             contentContainerStyle={styles.bodyContent}
             showsVerticalScrollIndicator
           >
-            <Text style={styles.intro}>
-              WaveDepth estimates the seabed depth profile from how ocean-wave
-              amplitude changes as waves move into shallow water (wave
-              shoaling). There are two ways to use it.
-            </Text>
+            <Text style={styles.intro}>{t("onboarding.intro")}</Text>
 
             {/* Record mode */}
-            <Text style={styles.sectionTitle}>Record mode (Record tab)</Text>
+            <Text style={styles.sectionTitle}>{t("onboarding.record_section_title")}</Text>
             <Text style={styles.sectionDesc}>
-              Film floating balls and let the app measure for you.
+              {t("onboarding.record_section_desc")}
             </Text>
 
-            <Step n="1" title="Register balls">
-              Photograph each floating ball so the app learns its color and can
-              auto-track it. Set each ball’s real diameter — it’s used as a
-              ruler for distance and amplitude.
+            <Step n="1" title={t("onboarding.record_step1_title")}>
+              {t("onboarding.record_step1_body")}
             </Step>
-            <Step n="2" title="Pick lens">
-              Choose the zoom you filmed at (0.5× / 1× / 2× / 3×) so distances
-              scale correctly.
+            <Step n="2" title={t("onboarding.record_step2_title")}>
+              {t("onboarding.record_step2_body")}
             </Step>
-            <Step n="3" title="Record">
-              Throw or place the ball where the shoaling starts — the point
-              where the wave height first begins to rise. Tap the red button to
-              record. Hold the phone as level and steady as you can; the motion
-              sensors correct for tilt. You can also tap “Gallery” to use an
-              existing video.
-              {"\n\n"}
-              How depth is estimated: the recording is split into 20-second
-              segments. For each 20 s segment the app estimates the depth at
-              wherever the ball is during that time. After 20 s pass, a new
-              depth is estimated at the ball’s new location. So as the ball
-              drifts shoreward you get a depth reading at each successive
-              position.
+            <Step n="3" title={t("onboarding.record_step3_title")}>
+              {t("onboarding.record_step3_body")}
             </Step>
-            <Step n="4" title="Processing">
-              The app tracks the ball’s up-and-down motion to measure wave
-              amplitude at the ball’s distance, for each 20 s segment.
-            </Step>
-            <Step n="5" title="Results">
-              View the estimated seabed depth profile across the ball’s path.
+            <Step n="4" title={t("onboarding.record_step4_title")}>
+              {t("onboarding.record_step4_body")}
             </Step>
 
             {/* Manual mode */}
             <Text style={[styles.sectionTitle, { marginTop: 24 }]}>
-              Manual mode (Manual tab)
+              {t("onboarding.manual_section_title")}
             </Text>
             <Text style={styles.sectionDesc}>
-              Enter measurements you already have.
+              {t("onboarding.manual_section_desc")}
             </Text>
 
-            <Step n="1" title="Wave period T (s)">
-              Seconds between successive wave crests.
+            <Step n="1" title={t("onboarding.manual_step1_title")}>
+              {t("onboarding.manual_step1_body")}
             </Step>
-            <Step n="2" title="Reference amplitude A_s (m)">
-              The wave amplitude at the start of the shoaling zone.
+            <Step n="2" title={t("onboarding.manual_step2_title")}>
+              {t("onboarding.manual_step2_body")}
             </Step>
-            <Step n="3" title="Measurement points">
-              For each point enter Distance (m) and Amplitude (m). Tap “+ Add
-              point” for more; ✕ removes one.
+            <Step n="3" title={t("onboarding.manual_step3_title")}>
+              {t("onboarding.manual_step3_body")}
             </Step>
-            <Step n="4" title="Calculate">
-              Tap “Calculate depth profile” to see the result.
+            <Step n="4" title={t("onboarding.manual_step4_title")}>
+              {t("onboarding.manual_step4_body")}
             </Step>
 
-            <Text style={[styles.sectionTitle, { marginTop: 24 }]}>Tips</Text>
-            <Text style={styles.tip}>• Record in good lighting.</Text>
-            <Text style={styles.tip}>
-              • Use balls in a color that contrasts with the water.
-            </Text>
-            <Text style={styles.tip}>• Keep the phone steady.</Text>
-            <Text style={styles.tip}>
-              • Keep the ball in frame for the whole clip.
-            </Text>
+            <Text style={[styles.sectionTitle, { marginTop: 24 }]}>{t("onboarding.tips_title")}</Text>
+            <Text style={styles.tip}>{t("onboarding.tip1")}</Text>
+            <Text style={styles.tip}>{t("onboarding.tip2")}</Text>
+            <Text style={styles.tip}>{t("onboarding.tip3")}</Text>
+            <Text style={styles.tip}>{t("onboarding.tip4")}</Text>
           </ScrollView>
 
           <Pressable onPress={close} style={styles.gotItBtn}>
-            <Text style={styles.gotItTxt}>Got it</Text>
+            <Text style={styles.gotItTxt}>{t("onboarding.got_it")}</Text>
           </Pressable>
         </View>
       </View>

@@ -1,9 +1,42 @@
-import { View, Text, Pressable, ScrollView, StyleSheet, Image } from "react-native";
+import {
+  View,
+  Text,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Image,
+  Linking,
+} from "react-native";
+import { useTranslation } from "react-i18next";
 
 import { useOnboarding } from "@/components/onboarding-context";
+import { LanguageButton } from "@/components/language-picker";
+
+const PRIVACY_URL =
+  "https://lime-allspice-cca.notion.site/Privacy-Policy-for-Wave-Shoaling-3803c2016b388042b6bef6cbdccf6736";
+const SUPPORT_URL =
+  "https://lime-allspice-cca.notion.site/Wave-Shoaling-Support-3453c2016b38802ea3b5fb617dfcbfb6";
 
 export default function HomeScreen() {
   const { open: openHelp } = useOnboarding();
+  const { t } = useTranslation();
+
+  function openExternal(url: string) {
+    Linking.openURL(url).catch(() => {});
+  }
+
+  function renderIntro(text: string) {
+    return text.split(/(<0>.*?<\/0>)/g).map((part, index) => {
+      if (part.startsWith("<0>") && part.endsWith("</0>")) {
+        return (
+          <Text key={index} style={styles.em}>
+            {part.slice(3, -4)}
+          </Text>
+        );
+      }
+      return <Text key={index}>{part}</Text>;
+    });
+  }
 
   return (
     <ScrollView
@@ -16,49 +49,52 @@ export default function HomeScreen() {
         resizeMode="cover"
       />
 
-      <Text style={styles.title}>WaveDepth</Text>
-      <Text style={styles.tagline}>Estimate seabed depth from ocean waves</Text>
+      <Text style={styles.title}>{t("home.title")}</Text>
+      <Text style={styles.tagline}>{t("home.tagline")}</Text>
 
       <View style={styles.card}>
-        <Text style={styles.body}>
-          As ocean waves move into shallow water they slow down and their
-          height changes — a process called <Text style={styles.em}>wave
-          shoaling</Text>. WaveDepth measures how the wave amplitude changes
-          and works backwards to estimate the <Text style={styles.em}>seabed
-          depth profile</Text>.
-        </Text>
+        <Text style={styles.body}>{renderIntro(t("home.intro"))}</Text>
       </View>
 
-      <Text style={styles.sectionTitle}>Two ways to use it</Text>
+      <Text style={styles.sectionTitle}>{t("home.section_title")}</Text>
 
       <View style={styles.card}>
-        <Text style={styles.cardHeading}>Record</Text>
-        <Text style={styles.body}>
-          Film floating balls in the water and the app tracks their motion to
-          measure the waves for you.
-        </Text>
+        <Text style={styles.cardHeading}>{t("home.record_heading")}</Text>
+        <Text style={styles.body}>{t("home.record_body")}</Text>
       </View>
 
       <View style={styles.card}>
-        <Text style={styles.cardHeading}>Manual</Text>
-        <Text style={styles.body}>
-          Already have measurements? Type in the wave period and amplitudes to
-          get the depth profile directly.
-        </Text>
+        <Text style={styles.cardHeading}>{t("home.manual_heading")}</Text>
+        <Text style={styles.body}>{t("home.manual_body")}</Text>
       </View>
 
       <Pressable onPress={openHelp} style={styles.helpBtn}>
-        <Text style={styles.helpBtnTxt}>How to use this app</Text>
+        <Text style={styles.helpBtnTxt}>{t("home.help_btn")}</Text>
       </Pressable>
 
       <View style={styles.disclaimer}>
-        <Text style={styles.disclaimerTitle}>⚠ Please read</Text>
-        <Text style={styles.disclaimerBody}>
-          These depth readings are rough estimates and can be inaccurate. Do
-          not rely on them for navigation, safety, or any real-world decisions.
-          The developer accepts no responsibility for any use of these results.
-        </Text>
+        <Text style={styles.disclaimerTitle}>{t("home.disclaimer_title")}</Text>
+        <Text style={styles.disclaimerBody}>{t("home.disclaimer_body")}</Text>
       </View>
+
+      <View style={styles.linkRow}>
+        <Pressable
+          onPress={() => openExternal(PRIVACY_URL)}
+          style={styles.policyLink}
+          accessibilityRole="link"
+        >
+          <Text style={styles.policyLinkTxt}>{t("home.privacy_link")}</Text>
+        </Pressable>
+        <Pressable
+          onPress={() => openExternal(SUPPORT_URL)}
+          style={styles.policyLink}
+          accessibilityRole="link"
+        >
+          <Text style={styles.policyLinkTxt}>{t("home.support_link")}</Text>
+        </Pressable>
+      </View>
+
+      <LanguageButton />
     </ScrollView>
   );
 }
@@ -151,5 +187,24 @@ const styles = StyleSheet.create({
     fontSize: 13,
     lineHeight: 20,
     color: "#d8c9a8",
+  },
+  linkRow: {
+    flexDirection: "row",
+    gap: 12,
+    marginTop: 12,
+  },
+  policyLink: {
+    flex: 1,
+    borderWidth: 1,
+    borderColor: "#2e5f83",
+    borderRadius: 10,
+    paddingVertical: 13,
+    alignItems: "center",
+    backgroundColor: "#0f1926",
+  },
+  policyLinkTxt: {
+    color: "#8ed8ff",
+    fontSize: 14,
+    fontWeight: "700",
   },
 });

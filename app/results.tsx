@@ -1,5 +1,7 @@
 import { View, Text, ScrollView, StyleSheet, Pressable } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
+import { useTranslation } from "react-i18next";
+import { fmtNum } from "../src/i18n/format";
 import { computeDepth } from "../lib/depthSolver";
 
 type PointComponent = {
@@ -45,6 +47,7 @@ function weightedMedian(
 export default function ResultsScreen() {
   const router = useRouter();
   const params = useLocalSearchParams();
+  const { t } = useTranslation();
 
   const T = parseFloat(params.T as string);
   const As = parseFloat(params.As as string);
@@ -64,10 +67,10 @@ export default function ResultsScreen() {
 
   const confBadge = !isNaN(Tconf)
     ? Tconf >= 0.7
-      ? { label: "high", color: "#1D9E75" }
+      ? { label: t("results.conf_high"), color: "#1D9E75" }
       : Tconf >= 0.4
-      ? { label: "med",  color: "#ef9f27" }
-      : { label: "low",  color: "#e24b4a" }
+      ? { label: t("results.conf_med"),  color: "#ef9f27" }
+      : { label: t("results.conf_low"),  color: "#e24b4a" }
     : null;
 
   // Compute depths. New recordings carry locked spectral components; old
@@ -153,13 +156,13 @@ export default function ResultsScreen() {
   return (
     <ScrollView style={styles.container}>
       <Pressable onPress={() => router.back()} style={styles.backBtn}>
-        <Text style={styles.backTxt}>← Back</Text>
+        <Text style={styles.backTxt}>{t("results.back")}</Text>
       </Pressable>
 
-      <Text style={styles.title}>Depth profile</Text>
+      <Text style={styles.title}>{t("results.title")}</Text>
       <View style={styles.subtitleRow}>
         <Text style={styles.subtitle}>
-          T = {T}s · A_s = {As}m · {validResults.length} points
+          {t("results.subtitle", { T, As, count: validResults.length })}
         </Text>
         {confBadge && (
           <View
@@ -169,7 +172,7 @@ export default function ResultsScreen() {
             ]}
           >
             <Text style={styles.confBadgeTxt}>
-              T conf: {confBadge.label}
+              {t("results.conf_label", { level: confBadge.label })}
             </Text>
           </View>
         )}
@@ -177,32 +180,42 @@ export default function ResultsScreen() {
 
       {debug && (
         <View style={styles.debugCard}>
-          <Text style={styles.debugTitle}>Measurement diagnostics</Text>
+          <Text style={styles.debugTitle}>{t("results.diag_title")}</Text>
           <Text style={styles.debugText}>
-            Focal: {debug.focalPx ?? "?"} px · {debug.focalSource ?? "unknown"}
+            {t("results.diag_focal", {
+              focal: debug.focalPx ?? "?",
+              source: debug.focalSource ?? t("results.diag_focal_unknown_source"),
+            })}
           </Text>
           <Text style={styles.debugText}>
-            Ball: {debug.referenceDiameterPx ?? "?"} px · Frames:{" "}
-            {debug.acceptedFrames ?? "?"} used
             {debug.lowConfidenceRejected !== undefined
-              ? " / " + debug.lowConfidenceRejected + " rejected"
-              : ""}
+              ? t("results.diag_ball_rejected", {
+                  ball: debug.referenceDiameterPx ?? "?",
+                  used: debug.acceptedFrames ?? "?",
+                  rejected: debug.lowConfidenceRejected,
+                })
+              : t("results.diag_ball", {
+                  ball: debug.referenceDiameterPx ?? "?",
+                  used: debug.acceptedFrames ?? "?",
+                })}
           </Text>
           <Text style={styles.debugText}>
-            Tilt: pitch {debug.referencePitchDeg ?? "?"}° · roll{" "}
-            {debug.referenceRollDeg ?? "?"}° · sensors{" "}
-            {debug.sensorSamples ?? 0}
+            {t("results.diag_tilt", {
+              pitch: debug.referencePitchDeg ?? "?",
+              roll: debug.referenceRollDeg ?? "?",
+              sensors: debug.sensorSamples ?? 0,
+            })}
           </Text>
         </View>
       )}
 
       {mixedCount > 0 && (
         <View style={styles.warningCard}>
-          <Text style={styles.warningTitle}>Mixed waves detected</Text>
+          <Text style={styles.warningTitle}>{t("results.mixed_title")}</Text>
           <Text style={styles.warningText}>
-            Multiple wave periods gave different depths in {mixedCount} segment
-            {mixedCount === 1 ? "" : "s"}. Treat those estimates as lower
-            confidence.
+            {mixedCount === 1
+              ? t("results.mixed_body_one", { count: mixedCount })
+              : t("results.mixed_body_other", { count: mixedCount })}
           </Text>
         </View>
       )}
@@ -210,11 +223,11 @@ export default function ResultsScreen() {
       {/* Data Table */}
       <View style={styles.table}>
         <View style={styles.headerRow}>
-          <Text style={[styles.headerCell, { flex: 1 }]}>Dist (m)</Text>
-          <Text style={[styles.headerCell, { flex: 0.9 }]}>T (s)</Text>
-          <Text style={[styles.headerCell, { flex: 1 }]}>A_t (m)</Text>
-          <Text style={[styles.headerCell, { flex: 1 }]}>A_t/A_s</Text>
-          <Text style={[styles.headerCell, { flex: 1.2 }]}>Depth (m)</Text>
+          <Text style={[styles.headerCell, { flex: 1 }]}>{t("results.col_dist")}</Text>
+          <Text style={[styles.headerCell, { flex: 0.9 }]}>{t("results.col_period")}</Text>
+          <Text style={[styles.headerCell, { flex: 1 }]}>{t("results.col_amp")}</Text>
+          <Text style={[styles.headerCell, { flex: 1 }]}>{t("results.col_amp_ratio")}</Text>
+          <Text style={[styles.headerCell, { flex: 1.2 }]}>{t("results.col_depth")}</Text>
         </View>
         {results.map((r, i) => (
           <View
@@ -225,17 +238,17 @@ export default function ResultsScreen() {
             ]}
           >
             <Text style={[styles.dataCell, { flex: 1 }]}>
-              {r.distance}
+              {fmtNum(r.distance, 1)}
             </Text>
             <Text style={[styles.dataCell, { flex: 0.9 }]}>
-              {r.period.toFixed(2)}
-              {r.mixed ? " mix" : ""}
+              {fmtNum(r.period, 2)}
+              {r.mixed ? t("results.row_mixed_suffix") : ""}
             </Text>
             <Text style={[styles.dataCell, { flex: 1 }]}>
-              {r.amplitude}
+              {fmtNum(r.amplitude, 2)}
             </Text>
             <Text style={[styles.dataCell, { flex: 1 }]}>
-              {(r.amplitude / As).toFixed(3)}
+              {fmtNum(r.amplitude / As, 3)}
             </Text>
             <Text
               style={[
@@ -244,23 +257,23 @@ export default function ResultsScreen() {
                 isNaN(r.depth) && { color: "#e24b4a" },
               ]}
             >
-              {isNaN(r.depth) ? "Error" : r.depth.toFixed(2)}
+              {isNaN(r.depth) ? t("results.row_error") : fmtNum(r.depth, 2)}
             </Text>
           </View>
         ))}
       </View>
 
       {/* Simple Bar Chart */}
-      <Text style={styles.chartTitle}>Depth profile visualization</Text>
+      <Text style={styles.chartTitle}>{t("results.chart_title")}</Text>
       <Text style={styles.hint}>
-        Bar height represents depth — taller = deeper
+        {t("results.chart_hint")}
       </Text>
       <View style={styles.chart}>
         {validResults.map((r, i) => {
           const barHeight = (r.depth / maxDepth) * 160;
           return (
             <View key={i} style={styles.barColumn}>
-              <Text style={styles.depthLabel}>{r.depth}m</Text>
+              <Text style={styles.depthLabel}>{fmtNum(r.depth, 1)}m</Text>
               <View
                 style={[
                   styles.bar,
@@ -275,7 +288,7 @@ export default function ResultsScreen() {
                   },
                 ]}
               />
-              <Text style={styles.distLabel}>{r.distance}m</Text>
+              <Text style={styles.distLabel}>{fmtNum(r.distance, 1)}m</Text>
             </View>
           );
         })}
@@ -284,26 +297,27 @@ export default function ResultsScreen() {
       {/* Summary */}
       <View style={styles.summaryRow}>
         <View style={styles.summaryCard}>
-          <Text style={styles.summaryLabel}>Shallowest</Text>
+          <Text style={styles.summaryLabel}>{t("results.summary_shallowest")}</Text>
           <Text style={styles.summaryValue}>
             {validResults.length > 0
-              ? Math.min(...validResults.map((r) => r.depth)).toFixed(2) +
-                " m"
-              : "—"}
+              ? t("results.summary_value_unit", {
+                  value: fmtNum(Math.min(...validResults.map((r) => r.depth)), 2),
+                })
+              : t("results.summary_none")}
           </Text>
         </View>
         <View style={styles.summaryCard}>
-          <Text style={styles.summaryLabel}>Deepest</Text>
+          <Text style={styles.summaryLabel}>{t("results.summary_deepest")}</Text>
           <Text style={styles.summaryValue}>
             {validResults.length > 0
-              ? maxDepth.toFixed(2) + " m"
-              : "—"}
+              ? t("results.summary_value_unit", { value: fmtNum(maxDepth, 2) })
+              : t("results.summary_none")}
           </Text>
         </View>
       </View>
 
       <Pressable onPress={() => router.back()} style={styles.newBtn}>
-        <Text style={styles.newTxt}>New measurement</Text>
+        <Text style={styles.newTxt}>{t("results.new_measurement")}</Text>
       </Pressable>
 
       <View style={{ height: 60 }} />
