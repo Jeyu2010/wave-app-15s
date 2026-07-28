@@ -37,6 +37,13 @@ function RootLayoutContent() {
           }}
         />
         <Stack.Screen
+          name="ball-seed"
+          options={{
+            title: 'Mark ball',
+            headerBackTitle: t('tabs.record'),
+          }}
+        />
+        <Stack.Screen
           name="results"
           options={{
             title: t('results.nav_title'),

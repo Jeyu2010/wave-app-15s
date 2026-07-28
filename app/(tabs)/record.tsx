@@ -138,7 +138,7 @@ export default function RecordScreen() {
           ? await stopMotionCaptureAndPersist()
           : undefined;
         if (video?.uri) {
-          goToProcessing(video.uri, motionUri, videoDurationMs);
+          goToBallSeed(video.uri, motionUri, videoDurationMs);
         }
       } catch {
         if (useSensors) {
@@ -152,7 +152,7 @@ export default function RecordScreen() {
     }
   }
 
-  function goToProcessing(
+  function goToBallSeed(
     videoUri: string,
     motionUri?: string,
     videoDurationMs?: number
@@ -175,7 +175,7 @@ export default function RecordScreen() {
     }
 
     (router as any).push({
-      pathname: "/processing",
+      pathname: "/ball-seed",
       params: navParams,
     });
   }

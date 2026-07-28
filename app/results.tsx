@@ -1,6 +1,7 @@
 import { View, Text, ScrollView, StyleSheet, Pressable } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useTranslation } from "react-i18next";
+import Svg, { Circle, Polyline, Rect } from "react-native-svg";
 import { fmtNum } from "../src/i18n/format";
 import { computeDepth } from "../lib/depthSolver";
 
@@ -29,6 +30,21 @@ type MeasurementDebug = {
   acceptedFrames?: number;
   lowConfidenceRejected?: number;
   sensorSamples?: number;
+  waterStrip?: {
+    angleDeg: number;
+    period: number;
+    confidence: number;
+    samples: number;
+  } | null;
+  imageWidth?: number;
+  imageHeight?: number;
+  trackPath?: {
+    x: number;
+    y: number;
+    d: number;
+    c: number;
+    f: number;
+  }[];
 };
 
 function weightedMedian(
@@ -206,6 +222,57 @@ export default function ResultsScreen() {
               sensors: debug.sensorSamples ?? 0,
             })}
           </Text>
+          {debug.waterStrip && (
+            <Text style={styles.debugText}>
+              Water strip: {fmtNum(debug.waterStrip.period, 2)}s · angle{" "}
+              {fmtNum(debug.waterStrip.angleDeg, 0)}° · conf{" "}
+              {fmtNum(debug.waterStrip.confidence * 100, 0)}% · samples{" "}
+              {debug.waterStrip.samples}
+            </Text>
+          )}
+          {debug.trackPath &&
+            debug.trackPath.length >= 2 &&
+            debug.imageWidth &&
+            debug.imageHeight && (
+              <View style={styles.trackPlot}>
+                <Text style={styles.trackTitle}>Tracked ball path</Text>
+                <Svg width="100%" height="160" viewBox="0 0 320 160">
+                  <Rect
+                    x="0"
+                    y="0"
+                    width="320"
+                    height="160"
+                    rx="8"
+                    fill="#08111d"
+                    stroke="#20344f"
+                    strokeWidth="1"
+                  />
+                  <Polyline
+                    points={debug.trackPath
+                      .map(
+                        (p) =>
+                          `${(p.x / debug.imageWidth!) * 320},${
+                            (p.y / debug.imageHeight!) * 160
+                          }`
+                      )
+                      .join(" ")}
+                    fill="none"
+                    stroke="#4fc3f7"
+                    strokeWidth="2"
+                  />
+                  {debug.trackPath.map((p, idx) => (
+                    <Circle
+                      key={`${p.f}-${idx}`}
+                      cx={(p.x / debug.imageWidth!) * 320}
+                      cy={(p.y / debug.imageHeight!) * 160}
+                      r={idx === 0 ? 4 : 2.5}
+                      fill={idx === 0 ? "#1D9E75" : "#ff4d57"}
+                      opacity={Math.max(0.35, Math.min(1, p.c))}
+                    />
+                  ))}
+                </Svg>
+              </View>
+            )}
         </View>
       )}
 
@@ -404,6 +471,15 @@ const styles = StyleSheet.create({
     color: "#7a8ba3",
     fontSize: 12,
     lineHeight: 18,
+  },
+  trackPlot: {
+    marginTop: 12,
+  },
+  trackTitle: {
+    color: "#c8d6e5",
+    fontSize: 13,
+    fontWeight: "700",
+    marginBottom: 8,
   },
   table: {
     borderRadius: 10,

@@ -31,6 +31,13 @@ type RegisteredBall = {
   diameter: string;
 };
 
+type TapMarker = {
+  imgX: number;
+  imgY: number;
+  displayX: number;
+  displayY: number;
+};
+
 export default function BallRegisterScreen() {
   const router = useRouter();
   const params = useLocalSearchParams();
@@ -54,6 +61,7 @@ export default function BallRegisterScreen() {
 
   const [ball, setBall] = useState<RegisteredBall | null>(null);
   const [sensitivity, setSensitivity] = useState<'low' | 'med' | 'high'>('med');
+  const [tapMarker, setTapMarker] = useState<TapMarker | null>(null);
 
   async function takePhoto() {
     try {
@@ -70,6 +78,7 @@ export default function BallRegisterScreen() {
         // from false → true for this photo.
         setEngineReady(false);
         setCurrentPhoto(uri);
+        setTapMarker(null);
         setStep("loading");
       }
     } catch (e) {
@@ -155,6 +164,12 @@ export default function BallRegisterScreen() {
       );
       return;
     }
+    setTapMarker({
+      imgX,
+      imgY,
+      displayX: offsetX + imgX * scale,
+      displayY: offsetY + imgY * scale,
+    });
 
     try {
       // Sample with larger radius (25px) for better histogram
@@ -213,6 +228,7 @@ export default function BallRegisterScreen() {
     setBall(null);
     setCurrentPhoto(null);
     setImgDims(null);
+    setTapMarker(null);
     setStep("photo");
   }
 
@@ -338,6 +354,21 @@ export default function BallRegisterScreen() {
                       style={{ width: "100%", height: "100%" }}
                       resizeMode="contain"
                     />
+                    {tapMarker && (
+                      <View
+                        pointerEvents="none"
+                        style={[
+                          styles.tapCross,
+                          {
+                            left: tapMarker.displayX - 23,
+                            top: tapMarker.displayY - 23,
+                          },
+                        ]}
+                      >
+                        <View style={styles.tapCrossH} />
+                        <View style={styles.tapCrossV} />
+                      </View>
+                    )}
                     {detecting && (
                       <View style={styles.detectOverlay}>
                         <ActivityIndicator color="#4fc3f7" />
@@ -531,6 +562,25 @@ const styles = StyleSheet.create({
     position: "relative",
   },
   photo: { width: "100%", height: "100%" },
+  tapCross: {
+    position: "absolute",
+    width: 46,
+    height: 46,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  tapCrossH: {
+    position: "absolute",
+    width: 46,
+    height: 3,
+    backgroundColor: "#ff4d57",
+  },
+  tapCrossV: {
+    position: "absolute",
+    width: 3,
+    height: 46,
+    backgroundColor: "#ff4d57",
+  },
   detectOverlay: {
     position: "absolute",
     top: 0, left: 0, right: 0, bottom: 0,

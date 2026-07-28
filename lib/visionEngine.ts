@@ -27,6 +27,22 @@ const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
 
 let lastDetections = {};
 
+const MAX_LOST_FRAMES = 10;
+const MAX_REASONABLE_DIAMETER_RATIO = 0.35;
+const MIN_TRACK_SIZE_RATIO = 0.35;
+const MAX_TRACK_SIZE_RATIO = 2.8;
+const MIN_TRACK_JUMP_PX = 50;
+const MAX_TRACK_JUMP_FRAME_RATIO = 0.28;
+const MAX_TRACK_JUMP_DIAMETERS = 10;
+const WATER_STRIP_ANGLE_MIN_DEG = -3;
+const WATER_STRIP_ANGLE_MAX_DEG = 3;
+const WATER_STRIP_LENGTH_RATIO = 0.25;
+const WATER_STRIP_THICKNESS_RATIO = 0.012;
+const WATER_STRIP_MIN_LENGTH_PX = 120;
+const WATER_STRIP_MAX_LENGTH_PX = 260;
+const WATER_STRIP_MIN_THICKNESS_PX = 10;
+const WATER_STRIP_BALL_EXCLUDE_RADIUS_PX = 20;
+
 function rgbToHsv(r, g, b) {
   r /= 255; g /= 255; b /= 255;
   const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn;
@@ -374,9 +390,178 @@ function refineBlobDiameterFromMask(mask, w, h, blob) {
   return Math.max(1, diameter);
 }
 
+// ---- WATER STRIP PERIOD SIGNAL ----
+
+function clampValue(value, lo, hi) {
+  return Math.max(lo, Math.min(hi, value));
+}
+
+function meanWaterStripBrightness(imageData, centerX, centerY, ballDiameter) {
+  const w = imageData.width;
+  const h = imageData.height;
+  const d = imageData.data;
+  const length = clampValue(
+    w * WATER_STRIP_LENGTH_RATIO,
+    WATER_STRIP_MIN_LENGTH_PX,
+    WATER_STRIP_MAX_LENGTH_PX
+  );
+  const thickness = Math.max(
+    WATER_STRIP_MIN_THICKNESS_PX,
+    w * WATER_STRIP_THICKNESS_RATIO
+  );
+  const excludeRadius = Math.max(
+    WATER_STRIP_BALL_EXCLUDE_RADIUS_PX,
+    Math.max(1, ballDiameter) * 1.5
+  );
+  const out = [];
+
+  for (
+    let angleDeg = WATER_STRIP_ANGLE_MIN_DEG;
+    angleDeg <= WATER_STRIP_ANGLE_MAX_DEG;
+    angleDeg++
+  ) {
+    const theta = (angleDeg * Math.PI) / 180;
+    const ux = Math.cos(theta);
+    const uy = Math.sin(theta);
+    const vx = -uy;
+    const vy = ux;
+    let sum = 0;
+    let count = 0;
+    let sumSq = 0;
+
+    for (let s = -length / 2; s <= length / 2; s += 2) {
+      for (let n = -thickness / 2; n <= thickness / 2; n += 2) {
+        const x = Math.round(centerX + ux * s + vx * n);
+        const y = Math.round(centerY + uy * s + vy * n);
+        if (x < 0 || y < 0 || x >= w || y >= h) continue;
+        const dx = x - centerX;
+        const dy = y - centerY;
+        if (dx * dx + dy * dy <= excludeRadius * excludeRadius) continue;
+
+        const i = (y * w + x) * 4;
+        const lum = 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
+        sum += lum;
+        sumSq += lum * lum;
+        count++;
+      }
+    }
+
+    if (count > 20) {
+      const mean = sum / count;
+      const variance = Math.max(0, sumSq / count - mean * mean);
+      out.push({
+        angleDeg: angleDeg,
+        brightness: mean,
+        contrast: Math.sqrt(variance),
+        pixels: count
+      });
+    }
+  }
+
+  return out;
+}
+
 // ---- BEST BLOB SELECTION ----
 
-function selectBestBlob(blobs, prevDetection, fullToCanvasX, fullToCanvasY) {
+function predictedDetection(prevDetection, frameIndex) {
+  if (!prevDetection) return null;
+  const prevFrame = Number.isFinite(prevDetection.frameIndex)
+    ? prevDetection.frameIndex
+    : frameIndex - 1;
+  const dt = Math.max(1, Math.min(5, frameIndex - prevFrame));
+  return {
+    x: prevDetection.x + (prevDetection.vx || 0) * dt,
+    y: prevDetection.y + (prevDetection.vy || 0) * dt,
+    dt: dt
+  };
+}
+
+function blobPassesTrackGate(
+  blob,
+  prevDetection,
+  fullToCanvasX,
+  fullToCanvasY,
+  frameIndex,
+  fullW,
+  fullH
+) {
+  const diameterFull = blob.diameter / fullToCanvasX;
+  if (diameterFull > Math.min(fullW, fullH) * MAX_REASONABLE_DIAMETER_RATIO) {
+    return false;
+  }
+  if (!prevDetection || prevDetection.confidence < 0.2) return true;
+
+  const pred = predictedDetection(prevDetection, frameIndex);
+  const predX = pred.x * fullToCanvasX;
+  const predY = pred.y * fullToCanvasY;
+  const dist = Math.sqrt(
+    Math.pow(blob.cx - predX, 2) +
+    Math.pow(blob.cy - predY, 2)
+  ) / fullToCanvasX;
+  const maxJump = Math.min(
+    Math.max(fullW, fullH) * MAX_TRACK_JUMP_FRAME_RATIO,
+    Math.max(
+      MIN_TRACK_JUMP_PX,
+      prevDetection.pixelDiameter * MAX_TRACK_JUMP_DIAMETERS * Math.sqrt(pred.dt)
+    )
+  );
+  if (dist > maxJump) return false;
+
+  const sizeRatio = diameterFull / Math.max(1, prevDetection.pixelDiameter);
+  return sizeRatio >= MIN_TRACK_SIZE_RATIO && sizeRatio <= MAX_TRACK_SIZE_RATIO;
+}
+
+function updateTrack(ballId, result, frameIndex) {
+  const prev = lastDetections[ballId] || null;
+  const prevFrame =
+    prev && Number.isFinite(prev.frameIndex) ? prev.frameIndex : frameIndex - 1;
+  const dt = Math.max(1, frameIndex - prevFrame);
+  const rawVx = prev ? (result.x - prev.x) / dt : 0;
+  const rawVy = prev ? (result.y - prev.y) / dt : 0;
+  result.vx = prev ? 0.65 * (prev.vx || 0) + 0.35 * rawVx : rawVx;
+  result.vy = prev ? 0.65 * (prev.vy || 0) + 0.35 * rawVy : rawVy;
+  result.frameIndex = frameIndex;
+  result.misses = 0;
+  lastDetections[ballId] = result;
+  return result;
+}
+
+function markTrackMiss(ballId) {
+  const prev = lastDetections[ballId] || null;
+  if (!prev) return;
+  prev.misses = (prev.misses || 0) + 1;
+  if (prev.misses > MAX_LOST_FRAMES) {
+    delete lastDetections[ballId];
+  } else {
+    lastDetections[ballId] = prev;
+  }
+}
+
+function resultPassesTrackGate(result, prevDetection, frameIndex, fullW, fullH) {
+  if (result.pixelDiameter > Math.min(fullW, fullH) * MAX_REASONABLE_DIAMETER_RATIO) {
+    return false;
+  }
+  if (!prevDetection || prevDetection.confidence < 0.2) return true;
+
+  const pred = predictedDetection(prevDetection, frameIndex);
+  const dist = Math.sqrt(
+    Math.pow(result.x - pred.x, 2) +
+    Math.pow(result.y - pred.y, 2)
+  );
+  const maxJump = Math.min(
+    Math.max(fullW, fullH) * MAX_TRACK_JUMP_FRAME_RATIO,
+    Math.max(
+      MIN_TRACK_JUMP_PX,
+      prevDetection.pixelDiameter * MAX_TRACK_JUMP_DIAMETERS * Math.sqrt(pred.dt)
+    )
+  );
+  if (dist > maxJump) return false;
+
+  const sizeRatio = result.pixelDiameter / Math.max(1, prevDetection.pixelDiameter);
+  return sizeRatio >= MIN_TRACK_SIZE_RATIO && sizeRatio <= MAX_TRACK_SIZE_RATIO;
+}
+
+function selectBestBlob(blobs, prevDetection, fullToCanvasX, fullToCanvasY, frameIndex, fullW, fullH) {
   if (blobs.length === 0) return null;
 
   // Score each blob
@@ -384,6 +569,20 @@ function selectBestBlob(blobs, prevDetection, fullToCanvasX, fullToCanvasY) {
   let bestBlob = null;
 
   for (const blob of blobs) {
+    if (
+      !blobPassesTrackGate(
+        blob,
+        prevDetection,
+        fullToCanvasX,
+        fullToCanvasY,
+        frameIndex,
+        fullW,
+        fullH
+      )
+    ) {
+      continue;
+    }
+
     let score = 0;
 
     // Prefer circular blobs (ball-shaped)
@@ -398,8 +597,9 @@ function selectBestBlob(blobs, prevDetection, fullToCanvasX, fullToCanvasY) {
 
     // Motion prediction: prefer blobs near previous detection
     if (prevDetection) {
-      const predX = prevDetection.x * fullToCanvasX;
-      const predY = prevDetection.y * fullToCanvasY;
+      const pred = predictedDetection(prevDetection, frameIndex);
+      const predX = pred.x * fullToCanvasX;
+      const predY = pred.y * fullToCanvasY;
       const dist = Math.sqrt(
         Math.pow(blob.cx - predX, 2) +
         Math.pow(blob.cy - predY, 2)
@@ -419,7 +619,7 @@ function selectBestBlob(blobs, prevDetection, fullToCanvasX, fullToCanvasY) {
 
 // ---- MULTI-SCALE DETECTION ----
 
-function detectAtScale(canvas, ctx, profile, prevDetection, fullW, fullH) {
+function detectAtScale(canvas, ctx, profile, prevDetection, fullW, fullH, frameIndex) {
   const w = canvas.width;
   const h = canvas.height;
   const fullToCanvasX = w / fullW;
@@ -441,38 +641,49 @@ function detectAtScale(canvas, ctx, profile, prevDetection, fullW, fullH) {
   const blobs = findBlobs(cleaned, bp.width, bp.height, minBlobSize);
 
   // Select best blob
-  return selectBestBlob(blobs, prevDetection, fullToCanvasX, fullToCanvasY);
+  return selectBestBlob(
+    blobs,
+    prevDetection,
+    fullToCanvasX,
+    fullToCanvasY,
+    frameIndex,
+    fullW,
+    fullH
+  );
 }
 
 // ---- MAIN DETECTION PIPELINE ----
 
-function detectBall(profile, ballId, fullW, fullH) {
+function detectBall(profile, ballId, fullW, fullH, frameIndex) {
   const prev = lastDetections[ballId] || null;
 
   // Scale 1: Low res (160px) — fast broad search
   lowCanvas.width = 160;
   lowCanvas.height = Math.round(fullH * (160 / fullW));
   lowCtx.drawImage(mainCanvas, 0, 0, lowCanvas.width, lowCanvas.height);
-  const lowBlob = detectAtScale(lowCanvas, lowCtx, profile, prev, fullW, fullH);
+  const lowBlob = detectAtScale(lowCanvas, lowCtx, profile, prev, fullW, fullH, frameIndex);
 
   if (!lowBlob) {
     // Scale 2: Medium res (320px) — catches smaller balls
     medCanvas.width = 320;
     medCanvas.height = Math.round(fullH * (320 / fullW));
     medCtx.drawImage(mainCanvas, 0, 0, medCanvas.width, medCanvas.height);
-    const medBlob = detectAtScale(medCanvas, medCtx, profile, prev, fullW, fullH);
+    const medBlob = detectAtScale(medCanvas, medCtx, profile, prev, fullW, fullH, frameIndex);
 
-    if (!medBlob) return null;
+    if (!medBlob) {
+      markTrackMiss(ballId);
+      return null;
+    }
 
     // Refine at full res around medium detection
-    return refineDetection(medBlob, 320 / fullW, fullW, fullH, profile, ballId);
+    return refineDetection(medBlob, 320 / fullW, fullW, fullH, profile, ballId, frameIndex, prev);
   }
 
   // Refine at full res around low-res detection
-  return refineDetection(lowBlob, 160 / fullW, fullW, fullH, profile, ballId);
+  return refineDetection(lowBlob, 160 / fullW, fullW, fullH, profile, ballId, frameIndex, prev);
 }
 
-function refineDetection(blob, scale, fullW, fullH, profile, ballId) {
+function refineDetection(blob, scale, fullW, fullH, profile, ballId, frameIndex, prevDetection) {
   // Map to full-res coordinates
   const fullX = Math.round(blob.cx / scale);
   const fullY = Math.round(blob.cy / scale);
@@ -509,8 +720,11 @@ function refineDetection(blob, scale, fullW, fullH, profile, ballId) {
       pixelDiameter: estDiam,
       confidence: 0.15
     };
-    lastDetections[ballId] = result;
-    return result;
+    if (!resultPassesTrackGate(result, prevDetection, frameIndex, fullW, fullH)) {
+      markTrackMiss(ballId);
+      return null;
+    }
+    return updateTrack(ballId, result, frameIndex);
   }
 
   // Pick the most circular, largest blob
@@ -533,8 +747,11 @@ function refineDetection(blob, scale, fullW, fullH, profile, ballId) {
     confidence: confidence
   };
 
-  lastDetections[ballId] = result;
-  return result;
+  if (!resultPassesTrackGate(result, prevDetection, frameIndex, fullW, fullH)) {
+    markTrackMiss(ballId);
+    return null;
+  }
+  return updateTrack(ballId, result, frameIndex);
 }
 
 // ---- MESSAGE HANDLER ----
@@ -576,7 +793,7 @@ window.addEventListener('message', function(e) {
     if (msg.type === 'detect') {
       const results = [];
       for (const ball of msg.balls) {
-        const det = detectBall(ball.profile, ball.id, mainCanvas.width, mainCanvas.height);
+        const det = detectBall(ball.profile, ball.id, mainCanvas.width, mainCanvas.height, msg.frameIndex);
         results.push({
           ballId: ball.id,
           detection: det
@@ -595,9 +812,22 @@ window.addEventListener('message', function(e) {
         mainCanvas.width = img.width;
         mainCanvas.height = img.height;
         mainCtx.drawImage(img, 0, 0);
+        const imageData = mainCtx.getImageData(0, 0, mainCanvas.width, mainCanvas.height);
         const results = [];
+        const stripSignals = [];
         for (const ball of msg.balls) {
-          const det = detectBall(ball.profile, ball.id, mainCanvas.width, mainCanvas.height);
+          const det = detectBall(ball.profile, ball.id, mainCanvas.width, mainCanvas.height, msg.frameIndex);
+          if (det) {
+            stripSignals.push({
+              ballId: ball.id,
+              samples: meanWaterStripBrightness(
+                imageData,
+                det.x,
+                det.y,
+                det.pixelDiameter
+              )
+            });
+          }
           results.push({
             ballId: ball.id,
             detection: det
@@ -606,6 +836,7 @@ window.addEventListener('message', function(e) {
         window.ReactNativeWebView.postMessage(JSON.stringify({
           type: 'detections',
           results: results,
+          stripSignals: stripSignals,
           frameIndex: msg.frameIndex
         }));
       };
@@ -622,6 +853,22 @@ window.addEventListener('message', function(e) {
       lastDetections = {};
       window.ReactNativeWebView.postMessage(JSON.stringify({
         type: 'trackingReset'
+      }));
+    }
+
+    if (msg.type === 'seedTracking') {
+      lastDetections[msg.ballId] = {
+        x: msg.x,
+        y: msg.y,
+        pixelDiameter: msg.pixelDiameter,
+        confidence: 0.8,
+        frameIndex: msg.frameIndex || 0,
+        vx: 0,
+        vy: 0,
+        misses: 0
+      };
+      window.ReactNativeWebView.postMessage(JSON.stringify({
+        type: 'trackingSeeded'
       }));
     }
 
@@ -756,7 +1003,18 @@ export async function detectBalls(
   frameUri: string,
   balls: { id: number; profile: ColorProfile }[],
   frameIndex: number
-): Promise<{ ballId: number; detection: Detection | null }[]> {
+): Promise<{
+  results: { ballId: number; detection: Detection | null }[];
+  stripSignals: {
+    ballId: number;
+    samples: {
+      angleDeg: number;
+      brightness: number;
+      contrast: number;
+      pixels: number;
+    }[];
+  }[];
+}> {
   const base64 = await uriToBase64(frameUri);
 
   // One bridge round-trip per frame: load + detect in a single message.
@@ -767,7 +1025,10 @@ export async function detectBalls(
     30000
   );
 
-  return result.results;
+  return {
+    results: result.results,
+    stripSignals: result.stripSignals ?? [],
+  };
 }
 
 export async function resetTracking(
@@ -777,5 +1038,20 @@ export async function resetTracking(
     webview,
     { type: "resetTracking" },
     "trackingReset"
+  );
+}
+
+export async function seedTracking(
+  webview: RefObject<WebView | null>,
+  ballId: number,
+  x: number,
+  y: number,
+  pixelDiameter: number,
+  frameIndex: number = 0
+): Promise<void> {
+  await sendAndWait(
+    webview,
+    { type: "seedTracking", ballId, x, y, pixelDiameter, frameIndex },
+    "trackingSeeded"
   );
 }

@@ -18,6 +18,8 @@ export type SpectralComponent = {
   power: number;       // amplitude²
   powerShare: number;  // share among selected components
   confidence: number;  // single-component R², clamped to [0, 1]
+  cycleCount: number;  // observed cycles in the sample window
+  cycleConfidence: number; // confidence penalty for too few cycles
 };
 
 export type MultiSineComponentFit = {
@@ -45,6 +47,83 @@ function sampleTimes(samples: Sample[], fps: number): number[] {
   }
   const t0 = samples[0].frameIndex / fps;
   return samples.map((s) => s.frameIndex / fps - t0);
+}
+
+/**
+ * Gaussian low-pass smoothing for tracked ball motion.
+ *
+ * The tracker can follow real short ripples riding on the ball. Those are
+ * valid surface motion, but they are not the shoaling wave we want for depth.
+ * This keeps long-period wave motion while strongly reducing sub-second bobs.
+ */
+export function lowPassSamples(
+  samples: Sample[],
+  fps: number,
+  opts?: { sigmaSec?: number; radiusSec?: number }
+): Sample[] {
+  if (samples.length === 0) return [];
+  if (!(fps > 0) || !isFinite(fps)) {
+    throw new Error("FPS must be positive");
+  }
+
+  const sigmaSec = opts?.sigmaSec ?? 0.5;
+  const radiusSec = opts?.radiusSec ?? sigmaSec * 3;
+  if (!(sigmaSec > 0) || !isFinite(sigmaSec)) {
+    throw new Error("Low-pass sigma must be positive");
+  }
+  if (!(radiusSec > 0) || !isFinite(radiusSec)) {
+    throw new Error("Low-pass radius must be positive");
+  }
+
+  const times = samples.map((s) => s.frameIndex / fps);
+  return samples.map((sample, idx) => {
+    const centerT = times[idx];
+    let weightedY = 0;
+    let weightSum = 0;
+
+    for (let j = 0; j < samples.length; j++) {
+      const dt = times[j] - centerT;
+      if (Math.abs(dt) > radiusSec) continue;
+      const w = Math.exp(-0.5 * (dt / sigmaSec) ** 2);
+      weightedY += samples[j].y * w;
+      weightSum += w;
+    }
+
+    return {
+      frameIndex: sample.frameIndex,
+      y: weightSum > 0 ? weightedY / weightSum : sample.y,
+    };
+  });
+}
+
+export function bandPassSamples(
+  samples: Sample[],
+  fps: number,
+  opts?: {
+    fastSigmaSec?: number;
+    fastRadiusSec?: number;
+    slowSigmaSec?: number;
+    slowRadiusSec?: number;
+  }
+): Sample[] {
+  if (samples.length === 0) return [];
+
+  const fast = lowPassSamples(samples, fps, {
+    sigmaSec: opts?.fastSigmaSec ?? 0.45,
+    radiusSec: opts?.fastRadiusSec ?? 1.35,
+  });
+  const slowTrend = lowPassSamples(fast, fps, {
+    sigmaSec: opts?.slowSigmaSec ?? 2,
+    radiusSec: opts?.slowRadiusSec ?? 6,
+  });
+
+  const mean =
+    fast.reduce((sum, sample) => sum + sample.y, 0) / Math.max(fast.length, 1);
+
+  return fast.map((sample, idx) => ({
+    frameIndex: sample.frameIndex,
+    y: sample.y - slowTrend[idx].y + mean,
+  }));
 }
 
 function solveLinearSystem(M: number[][], b: number[]): number[] {
@@ -303,6 +382,8 @@ export function estimateDominantPeriods(
     minRelativeSeparation?: number;
     minPowerShare?: number;
     minConfidence?: number;
+    fullConfidenceCycles?: number;
+    cycleWindowSec?: number;
   }
 ): SpectralComponent[] {
   if (samples.length < 6) {
@@ -317,6 +398,8 @@ export function estimateDominantPeriods(
   const minRelativeSeparation = opts?.minRelativeSeparation ?? 0.15;
   const minPowerShare = opts?.minPowerShare ?? 0.08;
   const minConfidence = opts?.minConfidence ?? 0.1;
+  const fullConfidenceCycles = opts?.fullConfidenceCycles ?? 5;
+  const cycleWindowSec = opts?.cycleWindowSec;
   if (!(minPeriodSec > 0) || !(maxPeriodSec > minPeriodSec)) {
     throw new Error("Invalid period search range");
   }
@@ -326,6 +409,8 @@ export function estimateDominantPeriods(
 
   const ts = sampleTimes(samples, fps);
   const ys = samples.map((s) => s.y);
+  const sampleDurationSec =
+    (samples[samples.length - 1].frameIndex - samples[0].frameIndex + 1) / fps;
   const steps = Math.max(
     1,
     Math.ceil((maxPeriodSec - minPeriodSec) / coarseStepSec)
@@ -348,15 +433,29 @@ export function estimateDominantPeriods(
         frequency
       );
       const power = fit.amplitude * fit.amplitude;
-      if (power <= 1e-12 || fit.confidence < minConfidence) continue;
+      const fullCycleCount = sampleDurationSec / period;
+      const windowCycleCount =
+        cycleWindowSec !== undefined && cycleWindowSec > 0
+          ? cycleWindowSec / period
+          : fullCycleCount;
+      const cycleCount = Math.min(fullCycleCount, windowCycleCount);
+      const cycleConfidence = clamp(
+        (cycleCount - 1.5) / Math.max(0.001, fullConfidenceCycles - 1.5),
+        0,
+        1
+      );
+      const confidence = fit.confidence * cycleConfidence;
+      if (power <= 1e-12 || confidence < minConfidence) continue;
       candidates.push({
         period,
         frequency,
         amplitude: fit.amplitude,
         power,
         powerShare: 0,
-        confidence: fit.confidence,
-        score: power * fit.confidence,
+        confidence,
+        cycleCount,
+        cycleConfidence,
+        score: power * confidence * cycleConfidence,
       });
     } catch {
       // singular at this f — skip

@@ -1,8 +1,10 @@
 import {
+  bandPassSamples,
   estimateDominantPeriods,
   fitSine,
   fitMultiSineAtFrequencies,
   fitSineAtFrequency,
+  lowPassSamples,
   pixelToReal,
 } from "../signalAnalysis";
 
@@ -158,6 +160,111 @@ describe("multi-period wave analysis", () => {
       maxComponents: 3,
     });
     expect(components).toEqual([]);
+  });
+
+  test("penalizes periods with too few cycles in the measurement window", () => {
+    const fps = 10;
+    const samples = makeSamples(800, fps, (t) =>
+      30 * Math.sin((2 * Math.PI * t) / 20 + 0.2) +
+      12 * Math.sin((2 * Math.PI * t) / 3.3 - 0.4)
+    );
+    const components = estimateDominantPeriods(samples, fps, {
+      minPeriodSec: 3,
+      maxPeriodSec: 20,
+      maxComponents: 1,
+      cycleWindowSec: 20,
+    });
+
+    expect(components).toHaveLength(1);
+    expect(Math.abs(components[0].period - 3.3)).toBeLessThan(0.25);
+    expect(components[0].cycleCount).toBeGreaterThan(5);
+  });
+});
+
+describe("lowPassSamples", () => {
+  test("suppresses fast ripple bounce while preserving the main wave", () => {
+    const fps = 10;
+    const samples = makeSamples(400, fps, (t) =>
+      30 * Math.sin((2 * Math.PI * t) / 8 + 0.2) +
+      10 * Math.sin((2 * Math.PI * t) / 2 - 0.4)
+    );
+
+    const filtered = lowPassSamples(samples, fps, {
+      sigmaSec: 0.8,
+      radiusSec: 2.4,
+    });
+
+    const rawRipple = fitSineAtFrequency(samples, fps, 1 / 2);
+    const filteredRipple = fitSineAtFrequency(filtered, fps, 1 / 2);
+    const filteredMain = fitSineAtFrequency(filtered, fps, 1 / 8);
+
+    expect(rawRipple.amplitude).toBeGreaterThan(8);
+    expect(filteredRipple.amplitude).toBeLessThan(2);
+    expect(filteredMain.amplitude).toBeGreaterThan(22);
+    expect(filteredMain.amplitude).toBeLessThan(28);
+  });
+
+  test("preserves frame indices", () => {
+    const samples = [
+      { frameIndex: 10, y: 1 },
+      { frameIndex: 12, y: 2 },
+      { frameIndex: 15, y: 3 },
+    ];
+    const filtered = lowPassSamples(samples, 10);
+    expect(filtered.map((s) => s.frameIndex)).toEqual([10, 12, 15]);
+  });
+});
+
+describe("filtered main-wave detection", () => {
+  test("filters short bounce and slow drift before choosing the main wave", () => {
+    const fps = 10;
+    const durationSec = 40;
+    const samples = makeSamples(durationSec * fps, fps, (t) =>
+      20 * Math.sin((2 * Math.PI * t) / 3.6 + 0.3) +
+      18 * Math.sin((2 * Math.PI * t) / 20 - 0.8) +
+      8 * Math.sin((2 * Math.PI * t) / 0.8 + 0.4)
+    );
+    const filtered = bandPassSamples(samples, fps, {
+      fastSigmaSec: 0.45,
+      fastRadiusSec: 1.35,
+      slowSigmaSec: 2,
+      slowRadiusSec: 6,
+    });
+
+    const components = estimateDominantPeriods(filtered, fps, {
+      minPeriodSec: 3,
+      maxPeriodSec: 20,
+      maxComponents: 1,
+    });
+
+    expect(components).toHaveLength(1);
+    expect(Math.abs(components[0].period - 3.6)).toBeLessThan(0.3);
+  });
+
+  test("detects wave period from a brightness strip signal", () => {
+    const fps = 20;
+    const durationSec = 40;
+    const samples = makeSamples(durationSec * fps, fps, (t) =>
+      110 +
+      14 * Math.sin((2 * Math.PI * t) / 3.4 + 0.2) +
+      6 * Math.sin((2 * Math.PI * t) / 0.7 - 0.3) +
+      10 * Math.sin((2 * Math.PI * t) / 20 + 0.9)
+    );
+    const filtered = bandPassSamples(samples, fps, {
+      fastSigmaSec: 0.45,
+      fastRadiusSec: 1.35,
+      slowSigmaSec: 2,
+      slowRadiusSec: 6,
+    });
+    const components = estimateDominantPeriods(filtered, fps, {
+      minPeriodSec: 3,
+      maxPeriodSec: 20,
+      maxComponents: 1,
+      cycleWindowSec: 20,
+    });
+
+    expect(components).toHaveLength(1);
+    expect(Math.abs(components[0].period - 3.4)).toBeLessThan(0.25);
   });
 });
 

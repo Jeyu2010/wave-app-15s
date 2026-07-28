@@ -17,8 +17,10 @@ import {
   handleVisionMessage,
   detectBalls,
   resetTracking,
+  seedTracking,
 } from "../lib/visionEngine";
 import {
+  bandPassSamples,
   estimateDominantPeriods,
   fitMultiSineAtFrequencies,
   pixelToReal,
@@ -42,12 +44,25 @@ type MotionSample = {
 type Orientation = { roll: number; pitchDown: number };
 const ZERO_ORIENTATION: Orientation = { roll: 0, pitchDown: 0 };
 
-const FRAME_INTERVAL_MS = 100;
+const FRAME_INTERVAL_MS = 50;
 const MAX_FRAMES = 3000;
 const FPS = 1000 / FRAME_INTERVAL_MS;
 const SEGMENT_SEC = 20;
 const SEGMENT_FRAMES = SEGMENT_SEC * FPS;
 const SMOOTHING_RADIUS = 4;
+const WAVE_MIN_PERIOD_SEC = 3;
+const WAVE_MAX_PERIOD_SEC = 20;
+const WAVE_PERIOD_STEP_SEC = 0.1;
+const MAX_EDGE_PERIOD_MARGIN_SEC = 0.15;
+const MIN_REASONABLE_BALL_DIAMETER_PX = 3;
+const MAX_REASONABLE_BALL_DIAMETER_FRAME_RATIO = 0.35;
+const WAVE_FAST_FILTER_SIGMA_SEC = 0.45;
+const WAVE_FAST_FILTER_RADIUS_SEC = 1.35;
+const WAVE_SLOW_DRIFT_SIGMA_SEC = 2;
+const WAVE_SLOW_DRIFT_RADIUS_SEC = 6;
+const WATER_STRIP_MIN_SAMPLES = 60;
+const WATER_STRIP_MIN_CONFIDENCE = 0.2;
+const WATER_STRIP_OVERRIDE_REL_DIFF = 0.35;
 
 type BallInfo = {
   id: number;
@@ -67,6 +82,21 @@ type TrackingData = {
   }[];
 };
 
+type WaterStripSample = {
+  frameIndex: number;
+  angleDeg: number;
+  brightness: number;
+  contrast: number;
+};
+
+type BallSeed = {
+  id: number;
+  x: number;
+  y: number;
+  frameWidth: number;
+  frameHeight: number;
+};
+
 export default function ProcessingScreen() {
   const router = useRouter();
   const params = useLocalSearchParams();
@@ -78,6 +108,15 @@ export default function ProcessingScreen() {
     try {
       const arr: BallInfo[] = JSON.parse(params.registeredBalls as string);
       return arr.length > 0 ? arr[0] : null;
+    } catch {
+      return null;
+    }
+  })();
+  const ballSeed: BallSeed | null = (() => {
+    try {
+      return typeof params.ballSeed === "string"
+        ? JSON.parse(params.ballSeed)
+        : null;
     } catch {
       return null;
     }
@@ -312,10 +351,12 @@ export default function ProcessingScreen() {
 
       const tracking: TrackingData = { frames: [] };
       const ballProfiles = [{ id: ball.id, profile: ball.colorProfile }];
+      const waterStripSamples: WaterStripSample[] = [];
 
       const runTracker = async () => {
         // Reset motion prediction before the first frame.
         await resetTracking(webviewRef);
+        let seedApplied = false;
 
         let f = 0;
         while (true) {
@@ -325,14 +366,44 @@ export default function ProcessingScreen() {
           if (f >= extracted.length) break;
 
           const { uri, frameIndex: actualFrameIndex } = extracted[f];
+          if (!seedApplied && ballSeed && imageWidth > 0 && imageHeight > 0) {
+            const seedX =
+              ballSeed.x * (imageWidth / Math.max(1, ballSeed.frameWidth));
+            const seedY =
+              ballSeed.y * (imageHeight / Math.max(1, ballSeed.frameHeight));
+            const seedDiameter = Math.max(
+              8,
+              Math.min(imageWidth, imageHeight) / 40
+            );
+            await seedTracking(
+              webviewRef,
+              ballSeed.id,
+              seedX,
+              seedY,
+              seedDiameter,
+              actualFrameIndex
+            );
+            seedApplied = true;
+          }
           try {
-            const results = await detectBalls(
+            const detectionPayload = await detectBalls(
               webviewRef,
               uri,
               ballProfiles,
-              f
+              actualFrameIndex
             );
-            for (const r of results) {
+            for (const strip of detectionPayload.stripSignals) {
+              if (strip.ballId !== ball.id) continue;
+              for (const sample of strip.samples) {
+                waterStripSamples.push({
+                  frameIndex: actualFrameIndex,
+                  angleDeg: sample.angleDeg,
+                  brightness: sample.brightness,
+                  contrast: sample.contrast,
+                });
+              }
+            }
+            for (const r of detectionPayload.results) {
               if (r.detection) {
                 tracking.frames.push({
                   frameIndex: actualFrameIndex,
@@ -474,6 +545,27 @@ export default function ProcessingScreen() {
         return;
       }
 
+      const maxReasonableBallDiameterPx =
+        imageWidth > 0 && imageHeight > 0
+          ? Math.min(imageWidth, imageHeight) *
+            MAX_REASONABLE_BALL_DIAMETER_FRAME_RATIO
+          : Infinity;
+      const framesAfterConfidence = tracking.frames.length;
+      tracking.frames = tracking.frames.filter(
+        (f) =>
+          f.pixelDiameter >= MIN_REASONABLE_BALL_DIAMETER_PX &&
+          f.pixelDiameter <= maxReasonableBallDiameterPx
+      );
+      const unreasonableSizeRejected =
+        framesAfterConfidence - tracking.frames.length;
+      if (tracking.frames.length === 0) {
+        setPhase("error");
+        setStatus(
+          t("processing.low_confidence", { color: ballColor })
+        );
+        return;
+      }
+
       const median = (xs: number[]): number => {
         const s = [...xs].sort((a, b) => a - b);
         return s.length % 2 === 1
@@ -507,6 +599,23 @@ export default function ProcessingScreen() {
         return yMedian(yCorrected.slice(lo, hi));
       });
 
+      const waveSamples = bandPassSamples(
+        tracking.frames.map((frame, idx) => ({
+          frameIndex: frame.frameIndex,
+          y: ySmoothed[idx],
+        })),
+        FPS,
+        {
+          fastSigmaSec: WAVE_FAST_FILTER_SIGMA_SEC,
+          fastRadiusSec: WAVE_FAST_FILTER_RADIUS_SEC,
+          slowSigmaSec: WAVE_SLOW_DRIFT_SIGMA_SEC,
+          slowRadiusSec: WAVE_SLOW_DRIFT_RADIUS_SEC,
+        }
+      );
+      const yWave = waveSamples.map((sample) => sample.y);
+      const lastTrackedFrameIndex =
+        tracking.frames[tracking.frames.length - 1].frameIndex;
+
       // 9-frame median pixel-diameter smoothing — same idea, suppresses
       // specular-highlight / morphology glitches before distance solve.
       const smoothedPixD: number[] = tracking.frames.map((_, idx) => {
@@ -527,17 +636,15 @@ export default function ProcessingScreen() {
           : smoothedPixD
       );
 
-      const spectrumSamples = tracking.frames.map((frame, idx) => ({
-        frameIndex: frame.frameIndex,
-        y: ySmoothed[idx],
-      }));
+      const spectrumSamples = waveSamples;
       let spectralComponents: ReturnType<typeof estimateDominantPeriods>;
       try {
         spectralComponents = estimateDominantPeriods(spectrumSamples, FPS, {
-          minPeriodSec: 3,
-          maxPeriodSec: 20,
-          coarseStepSec: 0.1,
-          maxComponents: 3,
+          minPeriodSec: WAVE_MIN_PERIOD_SEC,
+          maxPeriodSec: WAVE_MAX_PERIOD_SEC,
+          coarseStepSec: WAVE_PERIOD_STEP_SEC,
+          maxComponents: 1,
+          cycleWindowSec: SEGMENT_SEC,
         });
       } catch {
         setPhase("error");
@@ -545,6 +652,103 @@ export default function ProcessingScreen() {
         return;
       }
       if (spectralComponents.length === 0) {
+        setPhase("error");
+        setStatus(t("processing.no_usable_periods"));
+        return;
+      }
+      const waterStripFits = Array.from(
+        new Set(waterStripSamples.map((sample) => sample.angleDeg))
+      )
+        .map((angleDeg) => {
+          const angleSamples = waterStripSamples.filter(
+            (sample) => sample.angleDeg === angleDeg
+          );
+          if (angleSamples.length < WATER_STRIP_MIN_SAMPLES) return null;
+          try {
+            const filtered = bandPassSamples(
+              angleSamples.map((sample) => ({
+                frameIndex: sample.frameIndex,
+                y: sample.brightness,
+              })),
+              FPS,
+              {
+                fastSigmaSec: WAVE_FAST_FILTER_SIGMA_SEC,
+                fastRadiusSec: WAVE_FAST_FILTER_RADIUS_SEC,
+                slowSigmaSec: WAVE_SLOW_DRIFT_SIGMA_SEC,
+                slowRadiusSec: WAVE_SLOW_DRIFT_RADIUS_SEC,
+              }
+            );
+            const components = estimateDominantPeriods(filtered, FPS, {
+              minPeriodSec: WAVE_MIN_PERIOD_SEC,
+              maxPeriodSec: WAVE_MAX_PERIOD_SEC,
+              coarseStepSec: WAVE_PERIOD_STEP_SEC,
+              maxComponents: 1,
+              cycleWindowSec: SEGMENT_SEC,
+              minConfidence: 0.05,
+            });
+            const component = components[0];
+            if (!component) return null;
+            const meanContrast =
+              angleSamples.reduce((sum, sample) => sum + sample.contrast, 0) /
+              angleSamples.length;
+            return {
+              angleDeg,
+              period: component.period,
+              frequency: component.frequency,
+              confidence: component.confidence,
+              score: component.confidence * Math.max(1, meanContrast),
+              samples: angleSamples.length,
+            };
+          } catch {
+            return null;
+          }
+        })
+        .filter(
+          (
+            fit
+          ): fit is {
+            angleDeg: number;
+            period: number;
+            frequency: number;
+            confidence: number;
+            score: number;
+            samples: number;
+          } => fit !== null
+        )
+        .sort((a, b) => b.score - a.score);
+      const bestWaterStripFit = waterStripFits[0] ?? null;
+      const ballPeriod = spectralComponents[0].period;
+      if (
+        bestWaterStripFit &&
+        bestWaterStripFit.confidence >= WATER_STRIP_MIN_CONFIDENCE
+      ) {
+        const nearSearchLimit =
+          ballPeriod >= WAVE_MAX_PERIOD_SEC - MAX_EDGE_PERIOD_MARGIN_SEC;
+        const relativeDiff =
+          Math.abs(ballPeriod - bestWaterStripFit.period) /
+          Math.max(bestWaterStripFit.period, 0.001);
+        if (nearSearchLimit || relativeDiff > WATER_STRIP_OVERRIDE_REL_DIFF) {
+          spectralComponents = [
+            {
+              period: bestWaterStripFit.period,
+              frequency: bestWaterStripFit.frequency,
+              amplitude: spectralComponents[0].amplitude,
+              power: spectralComponents[0].power,
+              powerShare: 1,
+              confidence: Math.min(
+                spectralComponents[0].confidence,
+                bestWaterStripFit.confidence
+              ),
+              cycleCount: spectralComponents[0].cycleCount,
+              cycleConfidence: spectralComponents[0].cycleConfidence,
+            },
+          ];
+        }
+      }
+      if (
+        spectralComponents[0].period >=
+        WAVE_MAX_PERIOD_SEC - MAX_EDGE_PERIOD_MARGIN_SEC
+      ) {
         setPhase("error");
         setStatus(t("processing.no_usable_periods"));
         return;
@@ -573,11 +777,7 @@ export default function ProcessingScreen() {
 
       // Largest observed frameIndex bounds how many segments we walk;
       // anything past that is video that didn't track at all.
-      const lastFrameIndex =
-        tracking.frames.length > 0
-          ? tracking.frames[tracking.frames.length - 1].frameIndex
-          : -1;
-      const numSegments = Math.floor((lastFrameIndex + 1) / SEGMENT_FRAMES);
+      const numSegments = Math.floor((lastTrackedFrameIndex + 1) / SEGMENT_FRAMES);
 
       for (let s = 0; s < numSegments; s++) {
         const lo = s * SEGMENT_FRAMES;
@@ -605,7 +805,7 @@ export default function ProcessingScreen() {
 
         const segmentSamples = filteredIdxs.map((i) => ({
           frameIndex: tracking.frames[i].frameIndex,
-          y: ySmoothed[i],
+          y: yWave[i],
         }));
 
         let fit;
@@ -715,8 +915,29 @@ export default function ProcessingScreen() {
           (sum, segment) => sum + segment.acceptedFrames,
           0
         ),
-        lowConfidenceRejected,
+        lowConfidenceRejected: lowConfidenceRejected + unreasonableSizeRejected,
         sensorSamples: motionRaw.length,
+        waterStrip:
+          bestWaterStripFit !== null
+            ? {
+                angleDeg: bestWaterStripFit.angleDeg,
+                period: Math.round(bestWaterStripFit.period * 100) / 100,
+                confidence:
+                  Math.round(bestWaterStripFit.confidence * 100) / 100,
+                samples: bestWaterStripFit.samples,
+              }
+            : null,
+        imageWidth,
+        imageHeight,
+        trackPath: tracking.frames
+          .filter((_, idx) => idx % Math.max(1, Math.floor(tracking.frames.length / 180)) === 0)
+          .map((frame) => ({
+            x: Math.round(frame.x * 10) / 10,
+            y: Math.round(frame.y * 10) / 10,
+            d: Math.round(frame.pixelDiameter * 10) / 10,
+            c: Math.round(frame.confidence * 100) / 100,
+            f: frame.frameIndex,
+          })),
       };
       let summary =
         t("processing.summary_segments_count", {
