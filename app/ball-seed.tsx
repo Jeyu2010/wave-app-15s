@@ -26,6 +26,7 @@ export default function BallSeedScreen() {
   const registeredBalls = params.registeredBalls as string;
   const motionUri = params.motionUri as string | undefined;
   const videoDurationMs = params.videoDurationMs as string | undefined;
+  const cameraZoom = params.cameraZoom as string | undefined;
 
   const [frame, setFrame] = useState<{
     uri: string;
@@ -96,6 +97,7 @@ export default function BallSeedScreen() {
     };
     if (motionUri) navParams.motionUri = motionUri;
     if (videoDurationMs) navParams.videoDurationMs = videoDurationMs;
+    if (cameraZoom) navParams.cameraZoom = cameraZoom;
 
     (router as any).replace({
       pathname: "/processing",

@@ -30,11 +30,14 @@ type MeasurementDebug = {
   acceptedFrames?: number;
   lowConfidenceRejected?: number;
   sensorSamples?: number;
+  recordingZoomPercent?: number;
   waterStrip?: {
     angleDeg: number;
     period: number;
     confidence: number;
     samples: number;
+    angleCount?: number;
+    usableFraction?: number;
   } | null;
   imageWidth?: number;
   imageHeight?: number;
@@ -222,12 +225,26 @@ export default function ResultsScreen() {
               sensors: debug.sensorSamples ?? 0,
             })}
           </Text>
+          {debug.recordingZoomPercent !== undefined && (
+            <Text style={styles.debugText}>
+              Camera zoom: {debug.recordingZoomPercent}% (locked)
+            </Text>
+          )}
           {debug.waterStrip && (
             <Text style={styles.debugText}>
               Water strip: {fmtNum(debug.waterStrip.period, 2)}s · angle{" "}
               {fmtNum(debug.waterStrip.angleDeg, 0)}° · conf{" "}
               {fmtNum(debug.waterStrip.confidence * 100, 0)}% · samples{" "}
               {debug.waterStrip.samples}
+              {debug.waterStrip.angleCount !== undefined
+                ? ` · angles ${debug.waterStrip.angleCount}/7`
+                : ""}
+              {debug.waterStrip.usableFraction !== undefined
+                ? ` · clean ${fmtNum(
+                    debug.waterStrip.usableFraction * 100,
+                    0
+                  )}%`
+                : ""}
             </Text>
           )}
           {debug.trackPath &&

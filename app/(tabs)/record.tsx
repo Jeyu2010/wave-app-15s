@@ -27,6 +27,9 @@ type MotionSample = {
   orientation?: number;
 };
 
+const ZOOM_STEP = 0.05;
+const MAX_RECORDING_ZOOM = 0.4;
+
 export default function RecordScreen() {
   const router = useRouter();
   const params = useLocalSearchParams();
@@ -34,6 +37,7 @@ export default function RecordScreen() {
   const cameraRef = useRef<CameraView>(null);
   const [permission, requestPermission] = useCameraPermissions();
   const [isRecording, setIsRecording] = useState(false);
+  const [recordingZoom, setRecordingZoom] = useState(0);
 
   // null = checking, true = present, false = absent
   const [sensorsAvailable, setSensorsAvailable] = useState<boolean | null>(null);
@@ -65,6 +69,19 @@ export default function RecordScreen() {
     Math.floor(elapsedSec / 60) +
     ":" +
     String(elapsedSec % 60).padStart(2, "0");
+
+  function changeZoom(delta: number) {
+    if (isRecording) return;
+    setRecordingZoom((current) =>
+      Math.max(
+        0,
+        Math.min(
+          MAX_RECORDING_ZOOM,
+          Math.round((current + delta) / ZOOM_STEP) * ZOOM_STEP
+        )
+      )
+    );
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -138,7 +155,12 @@ export default function RecordScreen() {
           ? await stopMotionCaptureAndPersist()
           : undefined;
         if (video?.uri) {
-          goToBallSeed(video.uri, motionUri, videoDurationMs);
+          goToBallSeed(
+            video.uri,
+            motionUri,
+            videoDurationMs,
+            recordingZoom
+          );
         }
       } catch {
         if (useSensors) {
@@ -155,7 +177,8 @@ export default function RecordScreen() {
   function goToBallSeed(
     videoUri: string,
     motionUri?: string,
-    videoDurationMs?: number
+    videoDurationMs?: number,
+    cameraZoom?: number
   ) {
     if (!hasBalls) {
       Alert.alert(
@@ -172,6 +195,9 @@ export default function RecordScreen() {
     if (motionUri) navParams.motionUri = motionUri;
     if (videoDurationMs !== undefined && videoDurationMs > 0) {
       navParams.videoDurationMs = String(Math.round(videoDurationMs));
+    }
+    if (cameraZoom !== undefined) {
+      navParams.cameraZoom = cameraZoom.toFixed(2);
     }
 
     (router as any).push({
@@ -266,6 +292,7 @@ export default function RecordScreen() {
           mode="video"
           facing="back"
           mute={true}
+          zoom={recordingZoom}
         />
 
         <View style={styles.topBar}>
@@ -278,6 +305,61 @@ export default function RecordScreen() {
         </View>
 
         <View style={{ flex: 1 }} />
+
+        <View style={styles.zoomPanel}>
+          <Text style={styles.zoomLabel}>
+            {t("record.zoom_label", {
+              percent: Math.round(recordingZoom * 100),
+            })}
+          </Text>
+          <View style={styles.zoomControls}>
+            <Pressable
+              accessibilityLabel={t("record.zoom_out")}
+              disabled={isRecording || recordingZoom <= 0}
+              onPress={() => changeZoom(-ZOOM_STEP)}
+              style={({ pressed }) => [
+                styles.zoomBtn,
+                (isRecording || recordingZoom <= 0) && styles.zoomBtnDisabled,
+                pressed && !isRecording && styles.zoomBtnPressed,
+              ]}
+            >
+              <Text style={styles.zoomBtnTxt}>-</Text>
+            </Pressable>
+            <View style={styles.zoomMeter}>
+              <View
+                style={[
+                  styles.zoomMeterFill,
+                  {
+                    width:
+                      Math.round(
+                        (recordingZoom / MAX_RECORDING_ZOOM) * 100
+                      ) + "%" as `${number}%`,
+                  },
+                ]}
+              />
+            </View>
+            <Pressable
+              accessibilityLabel={t("record.zoom_in")}
+              disabled={
+                isRecording || recordingZoom >= MAX_RECORDING_ZOOM
+              }
+              onPress={() => changeZoom(ZOOM_STEP)}
+              style={({ pressed }) => [
+                styles.zoomBtn,
+                (isRecording || recordingZoom >= MAX_RECORDING_ZOOM) &&
+                  styles.zoomBtnDisabled,
+                pressed && !isRecording && styles.zoomBtnPressed,
+              ]}
+            >
+              <Text style={styles.zoomBtnTxt}>+</Text>
+            </Pressable>
+          </View>
+          <Text style={styles.zoomHint}>
+            {isRecording
+              ? t("record.zoom_locked")
+              : t("record.zoom_before_recording")}
+          </Text>
+        </View>
 
         <View style={styles.bottomBar}>
           <View style={styles.sideBtn} />
@@ -360,6 +442,62 @@ const styles = StyleSheet.create({
     color: "#4fc3f7",
     fontSize: 12,
     marginTop: 4,
+  },
+  zoomPanel: {
+    alignSelf: "center",
+    width: 220,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    marginBottom: 12,
+    backgroundColor: "rgba(0,0,0,0.62)",
+    borderRadius: 8,
+  },
+  zoomLabel: {
+    color: "#fff",
+    fontSize: 13,
+    fontWeight: "700",
+    textAlign: "center",
+  },
+  zoomControls: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    marginTop: 8,
+  },
+  zoomBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    borderWidth: 1,
+    borderColor: "#4fc3f7",
+    backgroundColor: "rgba(10,14,23,0.86)",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  zoomBtnDisabled: { opacity: 0.35 },
+  zoomBtnPressed: { backgroundColor: "rgba(79,195,247,0.22)" },
+  zoomBtnTxt: {
+    color: "#fff",
+    fontSize: 24,
+    lineHeight: 26,
+    fontWeight: "500",
+  },
+  zoomMeter: {
+    flex: 1,
+    height: 6,
+    overflow: "hidden",
+    borderRadius: 3,
+    backgroundColor: "rgba(255,255,255,0.25)",
+  },
+  zoomMeterFill: {
+    height: "100%",
+    backgroundColor: "#4fc3f7",
+  },
+  zoomHint: {
+    color: "#c8d6e5",
+    fontSize: 11,
+    textAlign: "center",
+    marginTop: 7,
   },
   bottomBar: {
     flexDirection: "row",

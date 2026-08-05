@@ -30,6 +30,13 @@ import {
   DEFAULT_FOCAL_LENGTH_PX,
   getFocalLengthPx,
 } from "../lib/distanceCalc";
+import {
+  ballAndStripPeriodsAgree,
+  findWaterStripConsensus,
+  MIN_COMPLETE_WAVE_CYCLES,
+  MIN_WATER_STRIP_CONFIDENCE,
+  WaterStripPeriodFit,
+} from "../lib/waterStripAnalysis";
 
 type MotionSample = {
   t: number;
@@ -61,8 +68,6 @@ const WAVE_FAST_FILTER_RADIUS_SEC = 1.35;
 const WAVE_SLOW_DRIFT_SIGMA_SEC = 2;
 const WAVE_SLOW_DRIFT_RADIUS_SEC = 6;
 const WATER_STRIP_MIN_SAMPLES = 60;
-const WATER_STRIP_MIN_CONFIDENCE = 0.2;
-const WATER_STRIP_OVERRIDE_REL_DIFF = 0.35;
 
 type BallInfo = {
   id: number;
@@ -87,6 +92,7 @@ type WaterStripSample = {
   angleDeg: number;
   brightness: number;
   contrast: number;
+  usableFraction: number;
 };
 
 type BallSeed = {
@@ -400,6 +406,7 @@ export default function ProcessingScreen() {
                   angleDeg: sample.angleDeg,
                   brightness: sample.brightness,
                   contrast: sample.contrast,
+                  usableFraction: sample.usableFraction,
                 });
               }
             }
@@ -656,7 +663,7 @@ export default function ProcessingScreen() {
         setStatus(t("processing.no_usable_periods"));
         return;
       }
-      const waterStripFits = Array.from(
+      const waterStripFits: WaterStripPeriodFit[] = Array.from(
         new Set(waterStripSamples.map((sample) => sample.angleDeg))
       )
         .map((angleDeg) => {
@@ -688,16 +695,23 @@ export default function ProcessingScreen() {
             });
             const component = components[0];
             if (!component) return null;
-            const meanContrast =
-              angleSamples.reduce((sum, sample) => sum + sample.contrast, 0) /
-              angleSamples.length;
+            const acceptedUsableFraction =
+              angleSamples.reduce(
+                (sum, sample) => sum + sample.usableFraction,
+                0
+              ) / angleSamples.length;
+            const frameCoverage = Math.min(
+              1,
+              angleSamples.length / Math.max(1, tracking.frames.length)
+            );
             return {
               angleDeg,
               period: component.period,
               frequency: component.frequency,
               confidence: component.confidence,
-              score: component.confidence * Math.max(1, meanContrast),
+              cycleCount: component.cycleCount,
               samples: angleSamples.length,
+              meanUsableFraction: acceptedUsableFraction * frameCoverage,
             };
           } catch {
             return null;
@@ -711,39 +725,23 @@ export default function ProcessingScreen() {
             period: number;
             frequency: number;
             confidence: number;
-            score: number;
+            cycleCount: number;
             samples: number;
+            meanUsableFraction: number;
           } => fit !== null
-        )
-        .sort((a, b) => b.score - a.score);
-      const bestWaterStripFit = waterStripFits[0] ?? null;
-      const ballPeriod = spectralComponents[0].period;
+        );
+      const waterStripConsensus = findWaterStripConsensus(waterStripFits);
+      const ballComponent = spectralComponents[0];
+      const ballPeriod = ballComponent.period;
       if (
-        bestWaterStripFit &&
-        bestWaterStripFit.confidence >= WATER_STRIP_MIN_CONFIDENCE
+        ballComponent.cycleCount < MIN_COMPLETE_WAVE_CYCLES ||
+        !waterStripConsensus ||
+        waterStripConsensus.confidence < MIN_WATER_STRIP_CONFIDENCE ||
+        !ballAndStripPeriodsAgree(ballPeriod, waterStripConsensus.period)
       ) {
-        const nearSearchLimit =
-          ballPeriod >= WAVE_MAX_PERIOD_SEC - MAX_EDGE_PERIOD_MARGIN_SEC;
-        const relativeDiff =
-          Math.abs(ballPeriod - bestWaterStripFit.period) /
-          Math.max(bestWaterStripFit.period, 0.001);
-        if (nearSearchLimit || relativeDiff > WATER_STRIP_OVERRIDE_REL_DIFF) {
-          spectralComponents = [
-            {
-              period: bestWaterStripFit.period,
-              frequency: bestWaterStripFit.frequency,
-              amplitude: spectralComponents[0].amplitude,
-              power: spectralComponents[0].power,
-              powerShare: 1,
-              confidence: Math.min(
-                spectralComponents[0].confidence,
-                bestWaterStripFit.confidence
-              ),
-              cycleCount: spectralComponents[0].cycleCount,
-              cycleConfidence: spectralComponents[0].cycleConfidence,
-            },
-          ];
-        }
+        setPhase("error");
+        setStatus(t("processing.period_validation_failed"));
+        return;
       }
       if (
         spectralComponents[0].period >=
@@ -917,14 +915,21 @@ export default function ProcessingScreen() {
         ),
         lowConfidenceRejected: lowConfidenceRejected + unreasonableSizeRejected,
         sensorSamples: motionRaw.length,
+        recordingZoomPercent: Math.round(
+          Math.max(0, Math.min(1, Number(params.cameraZoom) || 0)) * 100
+        ),
         waterStrip:
-          bestWaterStripFit !== null
+          waterStripConsensus !== null
             ? {
-                angleDeg: bestWaterStripFit.angleDeg,
-                period: Math.round(bestWaterStripFit.period * 100) / 100,
+                angleDeg: waterStripConsensus.angleDeg,
+                period: Math.round(waterStripConsensus.period * 100) / 100,
                 confidence:
-                  Math.round(bestWaterStripFit.confidence * 100) / 100,
-                samples: bestWaterStripFit.samples,
+                  Math.round(waterStripConsensus.confidence * 100) / 100,
+                samples: waterStripConsensus.samples,
+                angleCount: waterStripConsensus.angleCount,
+                usableFraction:
+                  Math.round(waterStripConsensus.meanUsableFraction * 100) /
+                  100,
               }
             : null,
         imageWidth,

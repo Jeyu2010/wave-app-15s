@@ -42,6 +42,10 @@ const WATER_STRIP_MIN_LENGTH_PX = 120;
 const WATER_STRIP_MAX_LENGTH_PX = 260;
 const WATER_STRIP_MIN_THICKNESS_PX = 10;
 const WATER_STRIP_BALL_EXCLUDE_RADIUS_PX = 20;
+const WATER_STRIP_MIN_USABLE_FRACTION = 0.8;
+const WATER_STRIP_WHITE_LUMINANCE = 235;
+const WATER_STRIP_WHITE_CHROMA = 28;
+const WATER_STRIP_COLOR_DISTANCE = 0.16;
 
 function rgbToHsv(r, g, b) {
   r /= 255; g /= 255; b /= 255;
@@ -396,6 +400,15 @@ function clampValue(value, lo, hi) {
   return Math.max(lo, Math.min(hi, value));
 }
 
+function medianValue(values) {
+  if (values.length === 0) return 0;
+  const sorted = values.slice().sort(function(a, b) { return a - b; });
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0
+    ? (sorted[mid - 1] + sorted[mid]) / 2
+    : sorted[mid];
+}
+
 function meanWaterStripBrightness(imageData, centerX, centerY, ballDiameter) {
   const w = imageData.width;
   const h = imageData.height;
@@ -425,9 +438,7 @@ function meanWaterStripBrightness(imageData, centerX, centerY, ballDiameter) {
     const uy = Math.sin(theta);
     const vx = -uy;
     const vy = ux;
-    let sum = 0;
-    let count = 0;
-    let sumSq = 0;
+    const pixels = [];
 
     for (let s = -length / 2; s <= length / 2; s += 2) {
       for (let n = -thickness / 2; n <= thickness / 2; n += 2) {
@@ -439,21 +450,72 @@ function meanWaterStripBrightness(imageData, centerX, centerY, ballDiameter) {
         if (dx * dx + dy * dy <= excludeRadius * excludeRadius) continue;
 
         const i = (y * w + x) * 4;
-        const lum = 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
-        sum += lum;
-        sumSq += lum * lum;
-        count++;
+        const r = d[i];
+        const g = d[i + 1];
+        const b = d[i + 2];
+        const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        const total = Math.max(1, r + g + b);
+        pixels.push({
+          r: r,
+          g: g,
+          b: b,
+          lum: lum,
+          rn: r / total,
+          gn: g / total,
+          bn: b / total
+        });
       }
     }
 
-    if (count > 20) {
-      const mean = sum / count;
-      const variance = Math.max(0, sumSq / count - mean * mean);
+    if (pixels.length > 20) {
+      const waterCandidates = pixels.filter(function(pixel) {
+        const chroma = Math.max(pixel.r, pixel.g, pixel.b) -
+          Math.min(pixel.r, pixel.g, pixel.b);
+        return !(
+          pixel.lum >= WATER_STRIP_WHITE_LUMINANCE &&
+          chroma <= WATER_STRIP_WHITE_CHROMA
+        );
+      });
+      const colorBase = waterCandidates.length > 20
+        ? waterCandidates
+        : pixels;
+      const baseRn = medianValue(colorBase.map(function(pixel) { return pixel.rn; }));
+      const baseGn = medianValue(colorBase.map(function(pixel) { return pixel.gn; }));
+      const baseBn = medianValue(colorBase.map(function(pixel) { return pixel.bn; }));
+      const clean = pixels.filter(function(pixel) {
+        const chroma = Math.max(pixel.r, pixel.g, pixel.b) -
+          Math.min(pixel.r, pixel.g, pixel.b);
+        const nearWhite =
+          pixel.lum >= WATER_STRIP_WHITE_LUMINANCE &&
+          chroma <= WATER_STRIP_WHITE_CHROMA;
+        const colorDistance = Math.sqrt(
+          Math.pow(pixel.rn - baseRn, 2) +
+          Math.pow(pixel.gn - baseGn, 2) +
+          Math.pow(pixel.bn - baseBn, 2)
+        );
+        return !nearWhite && colorDistance <= WATER_STRIP_COLOR_DISTANCE;
+      });
+      const usableFraction = clean.length / pixels.length;
+      if (
+        clean.length <= 20 ||
+        usableFraction < WATER_STRIP_MIN_USABLE_FRACTION
+      ) {
+        continue;
+      }
+
+      const luminances = clean.map(function(pixel) { return pixel.lum; });
+      const brightness = medianValue(luminances);
+      let sumSq = 0;
+      for (let i = 0; i < luminances.length; i++) {
+        const delta = luminances[i] - brightness;
+        sumSq += delta * delta;
+      }
       out.push({
         angleDeg: angleDeg,
-        brightness: mean,
-        contrast: Math.sqrt(variance),
-        pixels: count
+        brightness: brightness,
+        contrast: Math.sqrt(sumSq / clean.length),
+        pixels: clean.length,
+        usableFraction: usableFraction
       });
     }
   }
@@ -1012,6 +1074,7 @@ export async function detectBalls(
       brightness: number;
       contrast: number;
       pixels: number;
+      usableFraction: number;
     }[];
   }[];
 }> {
