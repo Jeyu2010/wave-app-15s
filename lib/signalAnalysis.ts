@@ -370,21 +370,24 @@ export function fitSineAtFrequency(
   );
 }
 
+export type PeriodEstimationOptions = {
+  minPeriodSec?: number;
+  maxPeriodSec?: number;
+  coarseStepSec?: number;
+  maxComponents?: number;
+  minAbsoluteSeparationSec?: number;
+  minRelativeSeparation?: number;
+  minPowerShare?: number;
+  minConfidence?: number;
+  fullConfidenceCycles?: number;
+  cycleWindowSec?: number;
+  minCycleCount?: number;
+};
+
 export function estimateDominantPeriods(
   samples: Sample[],
   fps: number,
-  opts?: {
-    minPeriodSec?: number;
-    maxPeriodSec?: number;
-    coarseStepSec?: number;
-    maxComponents?: number;
-    minAbsoluteSeparationSec?: number;
-    minRelativeSeparation?: number;
-    minPowerShare?: number;
-    minConfidence?: number;
-    fullConfidenceCycles?: number;
-    cycleWindowSec?: number;
-  }
+  opts?: PeriodEstimationOptions
 ): SpectralComponent[] {
   if (samples.length < 6) {
     throw new Error("Period spectrum needs at least 6 data points");
@@ -400,6 +403,7 @@ export function estimateDominantPeriods(
   const minConfidence = opts?.minConfidence ?? 0.1;
   const fullConfidenceCycles = opts?.fullConfidenceCycles ?? 5;
   const cycleWindowSec = opts?.cycleWindowSec;
+  const minCycleCount = opts?.minCycleCount ?? 0;
   if (!(minPeriodSec > 0) || !(maxPeriodSec > minPeriodSec)) {
     throw new Error("Invalid period search range");
   }
@@ -439,6 +443,7 @@ export function estimateDominantPeriods(
           ? cycleWindowSec / period
           : fullCycleCount;
       const cycleCount = Math.min(fullCycleCount, windowCycleCount);
+      if (cycleCount < minCycleCount) continue;
       const cycleConfidence = clamp(
         (cycleCount - 1.5) / Math.max(0.001, fullConfidenceCycles - 1.5),
         0,
@@ -504,6 +509,34 @@ export function estimateDominantPeriods(
     ...component,
     powerShare: keptPower > 0 ? component.power / keptPower : 0,
   }));
+}
+
+/**
+ * Runs a separate, wider spectrum selection for display-only alternatives.
+ * The selected calculation period is supplied as immutable input and is
+ * excluded from the returned candidates, so this helper cannot replace it.
+ */
+export function estimateDiagnosticPeriodCandidates(
+  samples: Sample[],
+  fps: number,
+  selectedPeriod: number,
+  opts?: PeriodEstimationOptions,
+  maxCandidates: number = 3
+): SpectralComponent[] {
+  if (!Number.isFinite(selectedPeriod) || selectedPeriod <= 0) return [];
+  const candidateLimit = Math.max(0, Math.floor(maxCandidates));
+  if (candidateLimit === 0) return [];
+
+  const matchToleranceSec = Math.max(0.001, (opts?.coarseStepSec ?? 0.1) / 2);
+  return estimateDominantPeriods(samples, fps, {
+    ...opts,
+    maxComponents: candidateLimit + 1,
+  })
+    .filter(
+      (component) =>
+        Math.abs(component.period - selectedPeriod) > matchToleranceSec
+    )
+    .slice(0, candidateLimit);
 }
 
 export function fitMultiSineAtFrequencies(

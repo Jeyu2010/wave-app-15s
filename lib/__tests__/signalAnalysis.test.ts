@@ -1,5 +1,6 @@
 import {
   bandPassSamples,
+  estimateDiagnosticPeriodCandidates,
   estimateDominantPeriods,
   fitSine,
   fitMultiSineAtFrequencies,
@@ -216,6 +217,66 @@ describe("lowPassSamples", () => {
 });
 
 describe("filtered main-wave detection", () => {
+  test("generates diagnostic alternatives without replacing the selected period", () => {
+    const fps = 10;
+    const samples = makeSamples(400, fps, (t) =>
+      32 * Math.sin((2 * Math.PI * t) / 6 + 0.1) +
+      18 * Math.sin((2 * Math.PI * t) / 4 - 0.4) +
+      14 * Math.sin((2 * Math.PI * t) / 9 + 0.7)
+    );
+    const options = {
+      minPeriodSec: 3,
+      maxPeriodSec: 10,
+      coarseStepSec: 0.1,
+      cycleWindowSec: 20,
+      minCycleCount: 2,
+      minConfidence: 0.02,
+    };
+    const selected = estimateDominantPeriods(samples, fps, {
+      ...options,
+      maxComponents: 1,
+    });
+    const selectedPeriod = selected[0].period;
+
+    const alternatives = estimateDiagnosticPeriodCandidates(
+      samples,
+      fps,
+      selectedPeriod,
+      options
+    );
+
+    expect(selected[0].period).toBe(selectedPeriod);
+    expect(alternatives.length).toBeGreaterThan(0);
+    expect(alternatives.length).toBeLessThanOrEqual(3);
+    expect(
+      alternatives.every(
+        (candidate) => Math.abs(candidate.period - selectedPeriod) > 0.05
+      )
+    ).toBe(true);
+  });
+
+  test("excludes a strong period with fewer than two complete cycles", () => {
+    const fps = 10;
+    const durationSec = 20;
+    const samples = makeSamples(durationSec * fps, fps, (t) =>
+      35 * Math.sin((2 * Math.PI * t) / 12 + 0.2) +
+      14 * Math.sin((2 * Math.PI * t) / 4 - 0.4)
+    );
+
+    const components = estimateDominantPeriods(samples, fps, {
+      minPeriodSec: 3,
+      maxPeriodSec: 20,
+      maxComponents: 1,
+      cycleWindowSec: 20,
+      minCycleCount: 2,
+      minConfidence: 0.02,
+    });
+
+    expect(components).toHaveLength(1);
+    expect(Math.abs(components[0].period - 4)).toBeLessThan(0.4);
+    expect(components[0].cycleCount).toBeGreaterThanOrEqual(2);
+  });
+
   test("filters short bounce and slow drift before choosing the main wave", () => {
     const fps = 10;
     const durationSec = 40;

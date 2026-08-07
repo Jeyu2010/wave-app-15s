@@ -21,6 +21,7 @@ import {
 } from "../lib/visionEngine";
 import {
   bandPassSamples,
+  estimateDiagnosticPeriodCandidates,
   estimateDominantPeriods,
   fitMultiSineAtFrequencies,
   pixelToReal,
@@ -32,11 +33,14 @@ import {
 } from "../lib/distanceCalc";
 import {
   ballAndStripPeriodsAgree,
-  findWaterStripConsensus,
+  BALL_STRIP_AGREEMENT_TOLERANCE,
   MIN_COMPLETE_WAVE_CYCLES,
   MIN_WATER_STRIP_CONFIDENCE,
+  periodDifferenceRatio,
+  selectBestWaterStripFit,
   WaterStripPeriodFit,
 } from "../lib/waterStripAnalysis";
+import { Z_S } from "../constants/physics";
 
 type MotionSample = {
   t: number;
@@ -354,6 +358,8 @@ export default function ProcessingScreen() {
       let cy = 0;
       let focalPx = DEFAULT_FOCAL_LENGTH_PX;
       let focalSourceLabel = t("processing.focal_default");
+      let focalSourceCode: "device" | "iphone-fallback" | "default" =
+        "default";
 
       const tracking: TrackingData = { frames: [] };
       const ballProfiles = [{ id: ball.id, profile: ball.colorProfile }];
@@ -472,6 +478,7 @@ export default function ProcessingScreen() {
       if (imageWidth > 0 && extracted.length > 0) {
         const fl = await getFocalLengthPx(extracted[0].uri, imageWidth);
         focalPx = fl.focalPx;
+        focalSourceCode = fl.source;
         focalSourceLabel =
           fl.source === "device"
             ? t("processing.focal_device")
@@ -510,6 +517,12 @@ export default function ProcessingScreen() {
 
       // Drop trailing static detections — expo-video-thumbnails clamps
       // past video end, so the detector sees identical phantom frames.
+      const detectedFrames = tracking.frames.length;
+      const averageTrackingConfidence =
+        detectedFrames > 0
+          ? tracking.frames.reduce((sum, frame) => sum + frame.confidence, 0) /
+            detectedFrames
+          : 0;
       {
         let trimEnd = tracking.frames.length;
         while (trimEnd >= 2) {
@@ -534,7 +547,6 @@ export default function ProcessingScreen() {
         );
         return;
       }
-
       // Drop low-confidence detections before any analysis. Refine fallback
       // frames are deliberately below this cutoff so approximate low-res
       // diameters do not bias distance.
@@ -572,6 +584,7 @@ export default function ProcessingScreen() {
         );
         return;
       }
+      const postFilterFrames = tracking.frames.length;
 
       const median = (xs: number[]): number => {
         const s = [...xs].sort((a, b) => a - b);
@@ -594,8 +607,8 @@ export default function ProcessingScreen() {
       });
 
       // 5-frame centered median on yCorrected — kills single-frame
-      // tracker glitches before they leak into the sine fit. At 10 FPS
-      // a 5-frame window is ~500 ms, narrow vs. typical 3+ s wave periods.
+      // tracker glitches before they leak into the sine fit. At 20 FPS
+      // a 5-frame window is ~250 ms, narrow vs. typical 3+ s wave periods.
       const yMedian = (xs: number[]): number => {
         const s = [...xs].sort((a, b) => a - b);
         return s[Math.floor(s.length / 2)];
@@ -652,6 +665,7 @@ export default function ProcessingScreen() {
           coarseStepSec: WAVE_PERIOD_STEP_SEC,
           maxComponents: 1,
           cycleWindowSec: SEGMENT_SEC,
+          minCycleCount: MIN_COMPLETE_WAVE_CYCLES,
         });
       } catch {
         setPhase("error");
@@ -691,6 +705,7 @@ export default function ProcessingScreen() {
               coarseStepSec: WAVE_PERIOD_STEP_SEC,
               maxComponents: 1,
               cycleWindowSec: SEGMENT_SEC,
+              minCycleCount: MIN_COMPLETE_WAVE_CYCLES,
               minConfidence: 0.05,
             });
             const component = components[0];
@@ -730,14 +745,14 @@ export default function ProcessingScreen() {
             meanUsableFraction: number;
           } => fit !== null
         );
-      const waterStripConsensus = findWaterStripConsensus(waterStripFits);
+      const bestWaterStripFit = selectBestWaterStripFit(waterStripFits);
       const ballComponent = spectralComponents[0];
       const ballPeriod = ballComponent.period;
       if (
         ballComponent.cycleCount < MIN_COMPLETE_WAVE_CYCLES ||
-        !waterStripConsensus ||
-        waterStripConsensus.confidence < MIN_WATER_STRIP_CONFIDENCE ||
-        !ballAndStripPeriodsAgree(ballPeriod, waterStripConsensus.period)
+        !bestWaterStripFit ||
+        bestWaterStripFit.confidence < MIN_WATER_STRIP_CONFIDENCE ||
+        !ballAndStripPeriodsAgree(ballPeriod, bestWaterStripFit.period)
       ) {
         setPhase("error");
         setStatus(t("processing.period_validation_failed"));
@@ -750,6 +765,26 @@ export default function ProcessingScreen() {
         setPhase("error");
         setStatus(t("processing.no_usable_periods"));
         return;
+      }
+      let diagnosticPeriodCandidates: ReturnType<
+        typeof estimateDiagnosticPeriodCandidates
+      > = [];
+      try {
+        diagnosticPeriodCandidates = estimateDiagnosticPeriodCandidates(
+          spectrumSamples,
+          FPS,
+          ballPeriod,
+          {
+            minPeriodSec: WAVE_MIN_PERIOD_SEC,
+            maxPeriodSec: WAVE_MAX_PERIOD_SEC,
+            coarseStepSec: WAVE_PERIOD_STEP_SEC,
+            cycleWindowSec: SEGMENT_SEC,
+            minCycleCount: MIN_COMPLETE_WAVE_CYCLES,
+          }
+        );
+      } catch {
+        // Diagnostics must never affect the selected calculation period.
+        diagnosticPeriodCandidates = [];
       }
       const componentFrequencies = spectralComponents.map((c) => c.frequency);
 
@@ -876,6 +911,17 @@ export default function ProcessingScreen() {
       const refAmp = segments[0].amplitudeM;
       const anchorDist = segments[0].distanceM;
       const referenceSegment = segments[0];
+      const usedFrames = segments.reduce(
+        (sum, segment) => sum + segment.acceptedFrames,
+        0
+      );
+      const rejectedFrames = Math.max(0, detectedFrames - postFilterFrames);
+      const missingFrames = Math.max(0, extracted.length - detectedFrames);
+      const leftoverFrames = Math.max(0, postFilterFrames - usedFrames);
+      const zoomRaw =
+        typeof params.cameraZoom === "string"
+          ? Number(params.cameraZoom)
+          : NaN;
 
       const referenceComponents = segments[0].components;
       const points = segments.map((s) => ({
@@ -903,35 +949,77 @@ export default function ProcessingScreen() {
         )
         .join(", ");
       const debug = {
+        ...(isFinite(videoDurationMs) && videoDurationMs > 0
+          ? {
+              recordingDurationSec:
+                Math.round((videoDurationMs / 1000) * 10) / 10,
+            }
+          : {}),
+        analyzedDurationSec: segments.length * SEGMENT_SEC,
+        frameRate: FPS,
+        segmentDurationSec: SEGMENT_SEC,
+        segmentCount: segments.length,
+        extractedFrames: extracted.length,
+        detectedFrames,
+        usedFrames,
+        missingFrames,
+        rejectedFrames,
+        leftoverFrames,
+        trackingCoverage:
+          extracted.length > 0
+            ? Math.round((detectedFrames / extracted.length) * 1000) / 1000
+            : 0,
+        averageTrackingConfidence:
+          Math.round(averageTrackingConfidence * 1000) / 1000,
+        physicalBallDiameter: ball.diameter,
         focalPx: Math.round(focalPx),
         focalSource: focalSourceLabel,
+        focalSourceCode,
         referenceDiameterPx: Math.round(referenceDiameterPx * 10) / 10,
         referencePitchDeg:
           Math.round(referenceSegment.pitchDeg * 10) / 10,
         referenceRollDeg: Math.round(referenceSegment.rollDeg * 10) / 10,
-        acceptedFrames: segments.reduce(
-          (sum, segment) => sum + segment.acceptedFrames,
-          0
-        ),
+        acceptedFrames: usedFrames,
         lowConfidenceRejected: lowConfidenceRejected + unreasonableSizeRejected,
         sensorSamples: motionRaw.length,
-        recordingZoomPercent: Math.round(
-          Math.max(0, Math.min(1, Number(params.cameraZoom) || 0)) * 100
-        ),
+        ...(isFinite(zoomRaw)
+          ? {
+              recordingZoomPercent: Math.round(
+                Math.max(0, Math.min(1, zoomRaw)) * 100
+              ),
+            }
+          : {}),
+        ballPeriod: {
+          period: Math.round(ballComponent.period * 1000) / 1000,
+          confidence: Math.round(ballComponent.confidence * 1000) / 1000,
+          cycleCount: Math.floor(ballComponent.cycleCount),
+          candidates: diagnosticPeriodCandidates.map((candidate) => ({
+            period: Math.round(candidate.period * 1000) / 1000,
+            confidence: Math.round(candidate.confidence * 1000) / 1000,
+            cycleCount: Math.floor(candidate.cycleCount),
+          })),
+        },
         waterStrip:
-          waterStripConsensus !== null
+          bestWaterStripFit !== null
             ? {
-                angleDeg: waterStripConsensus.angleDeg,
-                period: Math.round(waterStripConsensus.period * 100) / 100,
+                angleDeg: bestWaterStripFit.angleDeg,
+                period: Math.round(bestWaterStripFit.period * 100) / 100,
                 confidence:
-                  Math.round(waterStripConsensus.confidence * 100) / 100,
-                samples: waterStripConsensus.samples,
-                angleCount: waterStripConsensus.angleCount,
+                  Math.round(bestWaterStripFit.confidence * 100) / 100,
+                cycleCount: Math.floor(bestWaterStripFit.cycleCount),
+                samples: bestWaterStripFit.samples,
                 usableFraction:
-                  Math.round(waterStripConsensus.meanUsableFraction * 100) /
+                  Math.round(bestWaterStripFit.meanUsableFraction * 100) /
                   100,
               }
             : null,
+        periodDifferenceRatio: periodDifferenceRatio(
+          ballPeriod,
+          bestWaterStripFit.period
+        ),
+        periodAgreementLimit: BALL_STRIP_AGREEMENT_TOLERANCE,
+        referenceAmplitude: Math.round(refAmp * 10000) / 10000,
+        kh: Z_S,
         imageWidth,
         imageHeight,
         trackPath: tracking.frames

@@ -129,10 +129,8 @@ export default function BallRegisterScreen() {
     } catch {}
   }
 
-  async function handleTap(event: any) {
+  function handleTap(event: any) {
     if (!engineReady || !imgDims || detecting) return;
-
-    setDetecting(true);
 
     const { locationX, locationY } = event.nativeEvent;
 
@@ -157,7 +155,6 @@ export default function BallRegisterScreen() {
     const imgY = Math.round((locationY - offsetY) / scale);
 
     if (imgX < 0 || imgY < 0 || imgX > imgDims.width || imgY > imgDims.height) {
-      setDetecting(false);
       Alert.alert(
         t("ballRegister.err_tap_on_ball_title"),
         t("ballRegister.err_tap_on_ball_msg")
@@ -170,10 +167,22 @@ export default function BallRegisterScreen() {
       displayX: offsetX + imgX * scale,
       displayY: offsetY + imgY * scale,
     });
+  }
+
+  async function confirmBallPosition() {
+    if (!engineReady || !tapMarker || detecting) return;
+
+    setDetecting(true);
 
     try {
       // Sample with larger radius (25px) for better histogram
-      const profile = await sampleColor(webviewRef, imgX, imgY, 25, sensitivity);
+      const profile = await sampleColor(
+        webviewRef,
+        tapMarker.imgX,
+        tapMarker.imgY,
+        25,
+        sensitivity
+      );
 
       if (!profile) {
         Alert.alert(t("ballRegister.err_title"), t("ballRegister.err_could_not_analyze"));
@@ -383,9 +392,28 @@ export default function BallRegisterScreen() {
             </View>
 
             <Pressable
+              onPress={confirmBallPosition}
+              disabled={!tapMarker || detecting}
+              style={[
+                styles.confirmBtn,
+                (!tapMarker || detecting) && styles.confirmBtnDisabled,
+              ]}
+            >
+              <Text
+                style={[
+                  styles.confirmTxt,
+                  (!tapMarker || detecting) && styles.confirmTxtDisabled,
+                ]}
+              >
+                {tapMarker
+                  ? t("ballRegister.confirm_position")
+                  : t("ballRegister.place_cursor_first")}
+              </Text>
+            </Pressable>
+
+            <Pressable
               onPress={() => {
-                setStep("photo");
-                setCurrentPhoto(null);
+                retakePhoto();
               }}
               style={styles.retakeBtn}
             >
@@ -613,6 +641,28 @@ const styles = StyleSheet.create({
     color: "#fff",
     fontSize: 12,
     fontWeight: "700",
+  },
+  confirmBtn: {
+    backgroundColor: "#4fc3f7",
+    marginHorizontal: 16,
+    marginTop: 14,
+    borderRadius: 8,
+    minHeight: 48,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 16,
+  },
+  confirmBtnDisabled: {
+    backgroundColor: "#1e2d42",
+  },
+  confirmTxt: {
+    color: "#0a0e17",
+    fontSize: 15,
+    fontWeight: "700",
+    textAlign: "center",
+  },
+  confirmTxtDisabled: {
+    color: "#7a8ba3",
   },
   retakeBtn: {
     alignSelf: "center",
