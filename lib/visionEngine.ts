@@ -2,6 +2,12 @@ import { RefObject } from "react";
 import { WebView } from "react-native-webview";
 import * as FileSystem from "expo-file-system/legacy";
 import { ColorProfile, Detection } from "./ballDetector";
+import {
+  ANALYSIS_FRAME_RATE,
+  MEASUREMENT_SEGMENT_SEC,
+  samplesForDuration,
+  TRACK_LOST_TOLERANCE_SEC,
+} from "../constants/measurement";
 
 // The entire image processing engine runs inside this WebView HTML.
 // No pixels ever leave the WebView — only small result objects come back.
@@ -26,14 +32,22 @@ const cropCanvas = document.getElementById('crop');
 const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
 
 let lastDetections = {};
+let adaptiveProfiles = {};
+let waterRegions = {};
+let waterRegistration = {};
+let staticWaterModels = {};
 
-const MAX_LOST_FRAMES = 10;
+const MAX_LOST_FRAMES = ${samplesForDuration(
+  TRACK_LOST_TOLERANCE_SEC,
+  ANALYSIS_FRAME_RATE
+)};
 const MAX_REASONABLE_DIAMETER_RATIO = 0.35;
 const MIN_TRACK_SIZE_RATIO = 0.35;
 const MAX_TRACK_SIZE_RATIO = 2.8;
 const MIN_TRACK_JUMP_PX = 50;
 const MAX_TRACK_JUMP_FRAME_RATIO = 0.28;
 const MAX_TRACK_JUMP_DIAMETERS = 10;
+const MAX_PREDICTION_GAP_SEC = 0.75;
 const WATER_STRIP_ANGLE_MIN_DEG = -3;
 const WATER_STRIP_ANGLE_MAX_DEG = 3;
 const WATER_STRIP_LENGTH_RATIO = 0.25;
@@ -46,6 +60,12 @@ const WATER_STRIP_MIN_USABLE_FRACTION = 0.8;
 const WATER_STRIP_WHITE_LUMINANCE = 235;
 const WATER_STRIP_WHITE_CHROMA = 28;
 const WATER_STRIP_COLOR_DISTANCE = 0.16;
+const WATER_STRIP_ANALYSIS_END_SEC = ${MEASUREMENT_SEGMENT_SEC};
+const WATER_REGISTRATION_LONG_EDGE = 160;
+const WATER_REGISTRATION_MAX_SHIFT = 8;
+const WATER_REGISTRATION_MIN_CONFIDENCE = 0.3;
+const STATIC_WATER_MIN_FRAMES = 20;
+const STATIC_WATER_MAX_STD = 2.5;
 
 function rgbToHsv(r, g, b) {
   r /= 255; g /= 255; b /= 255;
@@ -83,29 +103,37 @@ function getSensParams(profile) {
 // ---- COLOR PROFILING ----
 // Build a 36-bin hue histogram from a large sample area
 
-function buildProfile(imageData, cx, cy, radius, sensitivity) {
+function collectColorStats(imageData, cx, cy, minRadius, maxRadius) {
   const w = imageData.width;
   const h = imageData.height;
   const d = imageData.data;
   const hueHist = new Array(36).fill(0);
   let satMin = 100, satMax = 0, valMin = 100, valMax = 0;
+  const chromaSum = [0, 0, 0];
+  const chromaSqSum = [0, 0, 0];
   let count = 0;
-  const r2 = radius * radius;
+  const minR2 = minRadius * minRadius;
+  const maxR2 = maxRadius * maxRadius;
 
-  for (let dy = -radius; dy <= radius; dy++) {
-    for (let dx = -radius; dx <= radius; dx++) {
-      if (dx*dx + dy*dy > r2) continue;
+  for (let dy = -maxRadius; dy <= maxRadius; dy++) {
+    for (let dx = -maxRadius; dx <= maxRadius; dx++) {
+      const distanceSq = dx*dx + dy*dy;
+      if (distanceSq < minR2 || distanceSq > maxR2) continue;
       const px = cx + dx, py = cy + dy;
       if (px < 0 || py < 0 || px >= w || py >= h) continue;
       const i = (py * w + px) * 4;
       const hsv = rgbToHsv(d[i], d[i+1], d[i+2]);
-      // Only reject near-pitch-black and near-pure-white pixels — the
-      // rest, including subtle ball-surface highlights and shaded sides,
-      // belong in the histogram so the matcher learns the full range
-      // the ball can look like under varying lighting.
-      if (hsv.v < 5 || (hsv.s < 5 && hsv.v > 95)) continue;
-      const bin = Math.min(35, Math.floor(hsv.h / 10));
-      hueHist[bin] += 1;
+      if (hsv.v < 4) continue;
+      const total = Math.max(1, d[i] + d[i+1] + d[i+2]);
+      const chromatic = [d[i] / total, d[i+1] / total, d[i+2] / total];
+      for (let channel = 0; channel < 3; channel++) {
+        chromaSum[channel] += chromatic[channel];
+        chromaSqSum[channel] += chromatic[channel] * chromatic[channel];
+      }
+      if (hsv.s >= 4) {
+        const bin = Math.min(35, Math.floor(hsv.h / 10));
+        hueHist[bin] += Math.max(0.1, hsv.s / 100);
+      }
       if (hsv.s < satMin) satMin = hsv.s;
       if (hsv.s > satMax) satMax = hsv.s;
       if (hsv.v < valMin) valMin = hsv.v;
@@ -116,23 +144,68 @@ function buildProfile(imageData, cx, cy, radius, sensitivity) {
 
   if (count === 0) return null;
 
-  // Normalize histogram
-  for (let i = 0; i < 36; i++) hueHist[i] /= count;
+  const hueTotal = hueHist.reduce(function(sum, value) { return sum + value; }, 0);
+  if (hueTotal > 0) {
+    for (let i = 0; i < 36; i++) hueHist[i] /= hueTotal;
+  }
+  const mean = chromaSum.map(function(value) { return value / count; });
+  const std = chromaSqSum.map(function(value, channel) {
+    return Math.sqrt(Math.max(0.000025, value / count - mean[channel] * mean[channel]));
+  });
+
+  return {
+    hueHist: hueHist,
+    satMin: satMin,
+    satMax: satMax,
+    valMin: valMin,
+    valMax: valMax,
+    chromaticMean: mean,
+    chromaticStd: std,
+    count: count
+  };
+}
+
+function buildProfile(imageData, cx, cy, radius, sensitivity) {
+  const safeRadius = Math.max(3, radius);
+  const foreground = collectColorStats(imageData, cx, cy, 0, safeRadius * 0.92);
+  const background = collectColorStats(
+    imageData,
+    cx,
+    cy,
+    safeRadius * 1.18,
+    safeRadius * 1.75
+  );
+  if (!foreground) return null;
 
   // Find peak hue bin
   let peakBin = 0, peakVal = 0;
   for (let i = 0; i < 36; i++) {
-    if (hueHist[i] > peakVal) { peakVal = hueHist[i]; peakBin = i; }
+    if (foreground.hueHist[i] > peakVal) {
+      peakVal = foreground.hueHist[i];
+      peakBin = i;
+    }
   }
 
   const sp = SENSITIVITY_PARAMS[sensitivity] || SENSITIVITY_PARAMS.med;
 
   return {
-    hueHist: hueHist,
-    satRange: [Math.max(satMin - sp.satExpand, 5), Math.min(satMax + sp.satExpand, 100)],
-    valRange: [Math.max(valMin - sp.valExpand, 5), Math.min(valMax + sp.valExpand, 100)],
+    hueHist: foreground.hueHist,
+    satRange: [
+      Math.max(foreground.satMin - sp.satExpand, 0),
+      Math.min(foreground.satMax + sp.satExpand, 100)
+    ],
+    valRange: [
+      Math.max(foreground.valMin - sp.valExpand, 3),
+      Math.min(foreground.valMax + sp.valExpand, 100)
+    ],
     huePeak: peakBin * 10 + 5,
-    sensitivity: sensitivity || 'med'
+    sensitivity: sensitivity || 'med',
+    foregroundChromaticMean: foreground.chromaticMean,
+    foregroundChromaticStd: foreground.chromaticStd,
+    backgroundChromaticMean: background ? background.chromaticMean : null,
+    backgroundChromaticStd: background ? background.chromaticStd : null,
+    backgroundHueHist: background ? background.hueHist : null,
+    sampleRadiusPx: safeRadius
   };
 }
 
@@ -144,16 +217,8 @@ function backproject(imageData, profile) {
   const h = imageData.height;
   const d = imageData.data;
   const mask = new Uint8Array(w * h);
+  const scores = new Float32Array(w * h);
   const sp = getSensParams(profile);
-
-  // Tiered matching:
-  //   Tier 1 (strong-hue, score > 1.4×threshold): bypass sat/val gates.
-  //     Catches sun-glint pixels (low sat) and shadow pixels (low val)
-  //     that have the right hue but fall outside the registered sat/val.
-  //   Tier 2 (weak-hue, score > threshold): also require sat/val in
-  //     range. Same as the pre-change behavior — protects against
-  //     false positives when the hue match is ambiguous.
-  const strongThresh = sp.scoreThresh * 1.4;
 
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
@@ -172,19 +237,58 @@ function backproject(imageData, profile) {
         if (profile.hueHist[right] > score) score = profile.hueHist[right];
       }
 
-      if (score > strongThresh) {
-        // Tier 1 — accept regardless of sat/val.
-        mask[y * w + x] = 1;
-      } else if (score > sp.scoreThresh) {
-        // Tier 2 — fall back to the strict three-gate check.
-        if (hsv.s < profile.satRange[0] || hsv.s > profile.satRange[1]) continue;
-        if (hsv.v < profile.valRange[0] || hsv.v > profile.valRange[1]) continue;
-        mask[y * w + x] = 1;
+      const inRange =
+        hsv.s >= profile.satRange[0] &&
+        hsv.s <= profile.satRange[1] &&
+        hsv.v >= profile.valRange[0] &&
+        hsv.v <= profile.valRange[1];
+      let foregroundLikelihood = 1;
+      let separation = 0.5;
+      if (profile.foregroundChromaticMean) {
+        const total = Math.max(1, d[i] + d[i+1] + d[i+2]);
+        const chromatic = [d[i] / total, d[i+1] / total, d[i+2] / total];
+        let foregroundDistanceSq = 0;
+        let backgroundDistanceSq = 0;
+        for (let channel = 0; channel < 3; channel++) {
+          const foregroundScale = Math.max(
+            0.025,
+            (profile.foregroundChromaticStd[channel] || 0.025) * 2.5
+          );
+          const foregroundDelta =
+            (chromatic[channel] - profile.foregroundChromaticMean[channel]) /
+            foregroundScale;
+          foregroundDistanceSq += foregroundDelta * foregroundDelta;
+          if (profile.backgroundChromaticMean) {
+            const backgroundScale = Math.max(
+              0.025,
+              (profile.backgroundChromaticStd[channel] || 0.025) * 2.5
+            );
+            const backgroundDelta =
+              (chromatic[channel] - profile.backgroundChromaticMean[channel]) /
+              backgroundScale;
+            backgroundDistanceSq += backgroundDelta * backgroundDelta;
+          }
+        }
+        foregroundLikelihood = Math.exp(-0.5 * foregroundDistanceSq);
+        if (profile.backgroundChromaticMean) {
+          const foregroundDistance = Math.sqrt(foregroundDistanceSq);
+          const backgroundDistance = Math.sqrt(backgroundDistanceSq);
+          separation = backgroundDistance /
+            Math.max(0.001, foregroundDistance + backgroundDistance);
+        }
       }
+      const rangeWeight = inRange ? 1 : 0.35;
+      const combinedScore =
+        score *
+        rangeWeight *
+        (0.35 + 0.65 * foregroundLikelihood) *
+        (0.4 + 0.6 * separation);
+      scores[y * w + x] = combinedScore;
+      if (combinedScore > sp.scoreThresh) mask[y * w + x] = 1;
     }
   }
 
-  return { mask, width: w, height: h };
+  return { mask, scores, width: w, height: h };
 }
 
 // ---- MORPHOLOGICAL OPERATIONS ----
@@ -223,41 +327,62 @@ function erode(mask, w, h, radius) {
 
 // ---- CONNECTED COMPONENTS (flood fill) ----
 
-function findBlobs(mask, w, h, minSize) {
+function findBlobs(connectivityMask, w, h, minSize, measurementMask, scoreMap) {
   const visited = new Uint8Array(w * h);
   const blobs = [];
+  const rawMask = measurementMask || connectivityMask;
 
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
-      if (!mask[y * w + x] || visited[y * w + x]) continue;
+      if (!connectivityMask[y * w + x] || visited[y * w + x]) continue;
 
       // BFS flood fill
       const queue = [[x, y]];
       visited[y * w + x] = 1;
-      let sumX = 0, sumY = 0, count = 0;
-      let minX = w, maxX = 0, minY = h, maxY = 0;
+      const componentPixels = [];
+      let queueIndex = 0;
 
-      while (queue.length > 0) {
-        const [cx, cy] = queue.shift();
-        sumX += cx; sumY += cy; count++;
-        if (cx < minX) minX = cx;
-        if (cx > maxX) maxX = cx;
-        if (cy < minY) minY = cy;
-        if (cy > maxY) maxY = cy;
+      while (queueIndex < queue.length) {
+        const [cx, cy] = queue[queueIndex++];
+        componentPixels.push(cy * w + cx);
 
         const neighbors = [[cx-1,cy],[cx+1,cy],[cx,cy-1],[cx,cy+1]];
         for (const [nx, ny] of neighbors) {
           if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
-          if (visited[ny * w + nx] || !mask[ny * w + nx]) continue;
+          if (visited[ny * w + nx] || !connectivityMask[ny * w + nx]) continue;
           visited[ny * w + nx] = 1;
           queue.push([nx, ny]);
         }
       }
 
-      if (count >= minSize) {
+      let sumX = 0, sumY = 0, count = 0, perimeter = 0, colorScore = 0;
+      let minX = w, maxX = 0, minY = h, maxY = 0;
+      for (let pixelIndex = 0; pixelIndex < componentPixels.length; pixelIndex++) {
+        const index = componentPixels[pixelIndex];
+        if (!rawMask[index]) continue;
+        const px = index % w;
+        const py = Math.floor(index / w);
+        sumX += px;
+        sumY += py;
+        count++;
+        colorScore += scoreMap ? scoreMap[index] : 1;
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (py < minY) minY = py;
+        if (py > maxY) maxY = py;
+        if (px === 0 || !rawMask[index - 1]) perimeter++;
+        if (px === w - 1 || !rawMask[index + 1]) perimeter++;
+        if (py === 0 || !rawMask[index - w]) perimeter++;
+        if (py === h - 1 || !rawMask[index + w]) perimeter++;
+      }
+
+      if (count >= minSize && perimeter > 0) {
         const bw = maxX - minX + 1;
         const bh = maxY - minY + 1;
-        const circularity = count / (Math.PI * (bw/2) * (bh/2));
+        const circularity = Math.max(
+          0,
+          Math.min(1, (4 * Math.PI * count) / (perimeter * perimeter))
+        );
         const aspectRatio = Math.min(bw, bh) / Math.max(bw, bh);
 
         // Subpixel centroid — float mean of mask pixels, no rounding.
@@ -275,9 +400,11 @@ function findBlobs(mask, w, h, minSize) {
           width: bw,
           height: bh,
           area: count,
+          perimeter: perimeter,
           circularity: circularity,
           aspectRatio: aspectRatio,
-          diameter: 2 * Math.sqrt(count / Math.PI)
+          diameter: 2 * Math.sqrt(count / Math.PI),
+          meanColorScore: colorScore / count
         });
       }
     }
@@ -322,7 +449,7 @@ function solve3x3(M, b) {
   return x;
 }
 
-function refineBlobDiameterFromMask(mask, w, h, blob) {
+function refineBlobCircleFromMask(mask, w, h, blob) {
   const cx = blob.cx;
   const cy = blob.cy;
   const areaDiameter = blob.diameter;
@@ -367,7 +494,9 @@ function refineBlobDiameterFromMask(mask, w, h, blob) {
     }
   }
 
-  let circleDiameter = areaDiameter;
+  let fittedCenterX = cx;
+  let fittedCenterY = cy;
+  let circleRadius = areaDiameter / 2;
   if (edgeCount >= 6) {
     const fit = solve3x3(
       [
@@ -381,17 +510,70 @@ function refineBlobDiameterFromMask(mask, w, h, blob) {
       const centerU = -fit[0] / 2;
       const centerV = -fit[1] / 2;
       const radiusSq = centerU * centerU + centerV * centerV - fit[2];
-      if (radiusSq > 0) circleDiameter = 2 * Math.sqrt(radiusSq);
+      const fittedRadius = radiusSq > 0 ? Math.sqrt(radiusSq) : 0;
+      const centerShift = Math.hypot(centerU, centerV);
+      if (
+        fittedRadius > areaDiameter * 0.25 &&
+        fittedRadius < areaDiameter * 0.9 &&
+        centerShift < areaDiameter * 0.45
+      ) {
+        fittedCenterX = cx + centerU;
+        fittedCenterY = cy + centerV;
+        circleRadius = fittedRadius;
+      }
     }
   }
 
   const boxDiameter = (blob.width + blob.height) / 2;
   const lo = areaDiameter * 0.7;
   const hi = areaDiameter * 1.35;
-  const clampedCircle = Math.max(lo, Math.min(hi, circleDiameter));
+  const clampedCircle = Math.max(lo, Math.min(hi, circleRadius * 2));
   const diameter = 0.45 * areaDiameter + 0.4 * clampedCircle + 0.15 * boxDiameter;
+  const finalRadius = Math.max(0.5, diameter / 2);
+  let residualSq = 0;
+  let residualCount = 0;
+  const angleBins = new Uint8Array(36);
+  for (let y = minY; y <= maxY; y++) {
+    for (let x = minX; x <= maxX; x++) {
+      if (!mask[y * w + x]) continue;
+      const edge =
+        x === 0 || y === 0 || x === w - 1 || y === h - 1 ||
+        !mask[y * w + x - 1] || !mask[y * w + x + 1] ||
+        !mask[(y - 1) * w + x] || !mask[(y + 1) * w + x];
+      if (!edge) continue;
+      const dx = x + 0.5 - fittedCenterX;
+      const dy = y + 0.5 - fittedCenterY;
+      const residual = Math.hypot(dx, dy) - finalRadius;
+      residualSq += residual * residual;
+      residualCount++;
+      const angle = Math.atan2(dy, dx);
+      const bin = Math.max(
+        0,
+        Math.min(35, Math.floor(((angle + Math.PI) / (2 * Math.PI)) * 36))
+      );
+      angleBins[bin] = 1;
+    }
+  }
+  const residualPx = residualCount > 0
+    ? Math.sqrt(residualSq / residualCount)
+    : finalRadius;
+  const edgeCoverage = angleBins.reduce(function(sum, value) {
+    return sum + value;
+  }, 0) / angleBins.length;
+  const radiusUncertaintyPx = Math.max(
+    0.25,
+    residualPx / Math.sqrt(Math.max(1, residualCount / 8))
+  );
 
-  return Math.max(1, diameter);
+  return {
+    x: fittedCenterX,
+    y: fittedCenterY,
+    diameter: Math.max(1, diameter),
+    residualPx: residualPx,
+    edgeCoverage: edgeCoverage,
+    radiusUncertaintyPx: radiusUncertaintyPx,
+    localizationUncertaintyPx: Math.max(0.2, radiusUncertaintyPx / Math.sqrt(2))
+  };
 }
 
 // ---- WATER STRIP PERIOD SIGNAL ----
@@ -409,10 +591,408 @@ function medianValue(values) {
     : sorted[mid];
 }
 
-function meanWaterStripBrightness(imageData, centerX, centerY, ballDiameter) {
+function registrationSignature(imageData) {
   const w = imageData.width;
   const h = imageData.height;
   const d = imageData.data;
+  const scale = Math.max(w, h) / WATER_REGISTRATION_LONG_EDGE;
+  const sw = Math.max(24, Math.round(w / scale));
+  const sh = Math.max(24, Math.round(h / scale));
+  const gray = new Float32Array(sw * sh);
+  const feature = new Float32Array(sw * sh);
+  for (let y = 0; y < sh; y++) {
+    const sourceY = Math.min(h - 1, Math.round((y + 0.5) * h / sh));
+    for (let x = 0; x < sw; x++) {
+      const sourceX = Math.min(w - 1, Math.round((x + 0.5) * w / sw));
+      const index = (sourceY * w + sourceX) * 4;
+      gray[y * sw + x] =
+        0.2126 * d[index] + 0.7152 * d[index + 1] + 0.0722 * d[index + 2];
+    }
+  }
+  for (let y = 1; y < sh - 1; y++) {
+    for (let x = 1; x < sw - 1; x++) {
+      const index = y * sw + x;
+      const neighborMean =
+        (gray[index - 1] + gray[index + 1] +
+          gray[index - sw] + gray[index + sw]) / 4;
+      feature[index] = gray[index] - neighborMean;
+    }
+  }
+  return {
+    width: sw,
+    height: sh,
+    scaleX: w / sw,
+    scaleY: h / sh,
+    feature: feature
+  };
+}
+
+function registrationScore(
+  reference,
+  current,
+  shiftX,
+  shiftY,
+  exclusions,
+  sampleStep
+) {
+  const w = reference.width;
+  const h = reference.height;
+  const step = sampleStep || 3;
+  let error = 0;
+  let count = 0;
+  for (let y = 3; y < h - 3; y += step) {
+    const currentY = y + shiftY;
+    if (currentY < 2 || currentY >= h - 2) continue;
+    for (let x = 3; x < w - 3; x += step) {
+      const currentX = x + shiftX;
+      if (currentX < 2 || currentX >= w - 2) continue;
+      let excluded = false;
+      for (let k = 0; k < exclusions.length; k++) {
+        const area = exclusions[k];
+        const testX = area.current ? currentX : x;
+        const testY = area.current ? currentY : y;
+        const dx = testX - area.x;
+        const dy = testY - area.y;
+        if (dx * dx + dy * dy <= area.radius * area.radius) {
+          excluded = true;
+          break;
+        }
+      }
+      if (excluded) continue;
+      const refValue = reference.feature[y * w + x];
+      const currentValue = current.feature[currentY * w + currentX];
+      const texture = Math.abs(refValue) + Math.abs(currentValue);
+      if (texture < 5) continue;
+      error += Math.abs(refValue - currentValue) / (texture + 8);
+      count++;
+    }
+  }
+  return count >= (step >= 6 ? 30 : 80) ? error / count : Infinity;
+}
+
+function estimateWaterRegistration(
+  imageData,
+  ballId,
+  ballX,
+  ballY,
+  ballDiameter,
+  frameIndex
+) {
+  const current = registrationSignature(imageData);
+  const state = waterRegistration[ballId];
+  const currentBall = {
+    x: ballX / current.scaleX,
+    y: ballY / current.scaleY,
+    radius: Math.max(3, ballDiameter * 1.8 / current.scaleX),
+    current: true
+  };
+  if (!state ||
+      state.reference.width !== current.width ||
+      state.reference.height !== current.height) {
+    waterRegistration[ballId] = {
+      reference: current,
+      ballX: currentBall.x,
+      ballY: currentBall.y,
+      ballRadius: currentBall.radius,
+      lastFrameIndex: frameIndex,
+      lastResult: { x: 0, y: 0, confidence: 1 }
+    };
+    return { x: 0, y: 0, confidence: 1 };
+  }
+
+  if (
+    Number.isFinite(frameIndex) &&
+    Number.isFinite(state.lastFrameIndex) &&
+    frameIndex > state.lastFrameIndex &&
+    frameIndex - state.lastFrameIndex < 2 &&
+    state.lastResult
+  ) {
+    return state.lastResult;
+  }
+
+  const reference = state.reference;
+  const exclusions = [
+    {
+      x: state.ballX,
+      y: state.ballY,
+      radius: state.ballRadius,
+      current: false
+    },
+    currentBall
+  ];
+  let bestX = 0;
+  let bestY = 0;
+  let bestScore = Infinity;
+  const maxShift = WATER_REGISTRATION_MAX_SHIFT;
+  for (let shiftY = -maxShift; shiftY <= maxShift; shiftY++) {
+    for (let shiftX = -maxShift; shiftX <= maxShift; shiftX++) {
+      const score = registrationScore(
+        reference,
+        current,
+        shiftX,
+        shiftY,
+        exclusions,
+        6
+      );
+      if (score < bestScore) {
+        bestScore = score;
+        bestX = shiftX;
+        bestY = shiftY;
+      }
+    }
+  }
+  const coarseX = bestX;
+  const coarseY = bestY;
+  for (let shiftY = coarseY - 1; shiftY <= coarseY + 1; shiftY++) {
+    if (shiftY < -maxShift || shiftY > maxShift) continue;
+    for (let shiftX = coarseX - 1; shiftX <= coarseX + 1; shiftX++) {
+      if (shiftX < -maxShift || shiftX > maxShift) continue;
+      const score = registrationScore(
+        reference,
+        current,
+        shiftX,
+        shiftY,
+        exclusions
+      );
+      if (score < bestScore) {
+        bestScore = score;
+        bestX = shiftX;
+        bestY = shiftY;
+      }
+    }
+  }
+
+  const zeroScore = registrationScore(
+    reference,
+    current,
+    0,
+    0,
+    exclusions
+  );
+  const matchQuality = Number.isFinite(bestScore)
+    ? clampValue(1 - bestScore / 0.65, 0, 1)
+    : 0;
+  const improvement = Number.isFinite(zeroScore) && zeroScore > 0
+    ? clampValue((zeroScore - bestScore) / zeroScore, 0, 1)
+    : 0;
+  const confidence = clampValue(0.75 * matchQuality + 0.25 * improvement, 0, 1);
+  if (confidence < WATER_REGISTRATION_MIN_CONFIDENCE) {
+    state.lastFrameIndex = frameIndex;
+    state.lastResult = { x: 0, y: 0, confidence: confidence };
+    return state.lastResult;
+  }
+  state.lastFrameIndex = frameIndex;
+  state.lastResult = {
+    x: bestX * current.scaleX,
+    y: bestY * current.scaleY,
+    confidence: confidence
+  };
+  return state.lastResult;
+}
+
+function pixelLuminance(imageData, x, y) {
+  const ix = Math.round(x);
+  const iy = Math.round(y);
+  if (ix < 0 || iy < 0 || ix >= imageData.width || iy >= imageData.height) {
+    return null;
+  }
+  const index = (iy * imageData.width + ix) * 4;
+  const d = imageData.data;
+  return 0.2126 * d[index] + 0.7152 * d[index + 1] + 0.0722 * d[index + 2];
+}
+
+function detectTetherLines(imageData, ballX, ballY, ballDiameter) {
+  const minDimension = Math.min(imageData.width, imageData.height);
+  const startRadius = Math.max(8, ballDiameter * 0.65);
+  const endRadius = Math.min(
+    minDimension * 0.32,
+    startRadius + Math.max(140, ballDiameter * 9)
+  );
+  const flank = clampValue(ballDiameter * 0.14, 3, 8);
+  const candidates = [];
+  for (let angleDeg = 0; angleDeg < 360; angleDeg += 5) {
+    const theta = angleDeg * Math.PI / 180;
+    const ux = Math.cos(theta);
+    const uy = Math.sin(theta);
+    const vx = -uy;
+    const vy = ux;
+    let signedSum = 0;
+    let absoluteSum = 0;
+    let contrasted = 0;
+    let count = 0;
+    for (let radius = startRadius; radius <= endRadius; radius += 4) {
+      const x = ballX + ux * radius;
+      const y = ballY + uy * radius;
+      const center = pixelLuminance(imageData, x, y);
+      const sideA = pixelLuminance(
+        imageData,
+        x + vx * flank,
+        y + vy * flank
+      );
+      const sideB = pixelLuminance(
+        imageData,
+        x - vx * flank,
+        y - vy * flank
+      );
+      if (center === null || sideA === null || sideB === null) continue;
+      const signed = (sideA + sideB) / 2 - center;
+      signedSum += signed;
+      absoluteSum += Math.abs(signed);
+      if (Math.abs(signed) >= 6) contrasted++;
+      count++;
+    }
+    if (count < 18 || absoluteSum <= 0) continue;
+    const coherence = Math.abs(signedSum) / absoluteSum;
+    const coverage = contrasted / count;
+    const score = absoluteSum / count * coherence * coverage;
+    if (coherence >= 0.55 && coverage >= 0.42 && score >= 3.5) {
+      candidates.push({
+        angle: theta,
+        score: score,
+        start: startRadius,
+        end: endRadius,
+        width: clampValue(ballDiameter * 0.12, 2.5, 8)
+      });
+    }
+  }
+  candidates.sort(function(a, b) { return b.score - a.score; });
+  const selected = [];
+  for (let i = 0; i < candidates.length && selected.length < 2; i++) {
+    const candidate = candidates[i];
+    const separated = selected.every(function(line) {
+      const delta = Math.abs(candidate.angle - line.angle);
+      const wrapped = Math.min(delta, 2 * Math.PI - delta);
+      return wrapped > 20 * Math.PI / 180;
+    });
+    if (separated) selected.push(candidate);
+  }
+  return selected;
+}
+
+function pointNearTether(x, y, ballX, ballY, lines) {
+  const dx = x - ballX;
+  const dy = y - ballY;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const ux = Math.cos(line.angle);
+    const uy = Math.sin(line.angle);
+    const along = dx * ux + dy * uy;
+    if (along < line.start || along > line.end) continue;
+    const across = Math.abs(-dx * uy + dy * ux);
+    if (across <= line.width) return true;
+  }
+  return false;
+}
+
+function updateStaticWaterModel(ballId, key, value, foreignColor, edge) {
+  if (!staticWaterModels[ballId]) staticWaterModels[ballId] = {};
+  const models = staticWaterModels[ballId];
+  let state = models[key];
+  if (!state) {
+    state = { count: 0, mean: 0, m2: 0 };
+    models[key] = state;
+  }
+  state.count++;
+  const delta = value - state.mean;
+  state.mean += delta / state.count;
+  state.m2 += delta * (value - state.mean);
+  const variance = state.count > 1 ? state.m2 / (state.count - 1) : Infinity;
+  return state.count >= STATIC_WATER_MIN_FRAMES &&
+    Math.sqrt(Math.max(0, variance)) <= STATIC_WATER_MAX_STD &&
+    (foreignColor || edge >= 12);
+}
+
+function buildFixedWaterRegions(w, h, ballX, ballY, ballDiameter) {
+  const length = clampValue(
+    w * WATER_STRIP_LENGTH_RATIO,
+    WATER_STRIP_MIN_LENGTH_PX,
+    WATER_STRIP_MAX_LENGTH_PX
+  );
+  const verticalOffset = Math.max(ballDiameter * 2.2, h * 0.045);
+  const horizontalOffset = Math.max(ballDiameter * 2.5, length * 0.55);
+  const marginX = length / 2 + 2;
+  const marginY = Math.max(WATER_STRIP_MIN_THICKNESS_PX, w * WATER_STRIP_THICKNESS_RATIO) + 2;
+  const clampX = function(x) { return clampValue(x, marginX, w - marginX); };
+  const clampY = function(y) { return clampValue(y, marginY, h - marginY); };
+  return [
+    { id: 'left', x: clampX(ballX - horizontalOffset), y: clampY(ballY) },
+    { id: 'right', x: clampX(ballX + horizontalOffset), y: clampY(ballY) },
+    { id: 'upper', x: clampX(ballX), y: clampY(ballY - verticalOffset) },
+    { id: 'lower', x: clampX(ballX), y: clampY(ballY + verticalOffset) }
+  ].filter(function(region, idx, all) {
+    return all.findIndex(function(other) {
+      return Math.abs(other.x - region.x) < 4 && Math.abs(other.y - region.y) < 4;
+    }) === idx;
+  });
+}
+
+function globalWaterModel(imageData, ballX, ballY, excludeRadius) {
+  const w = imageData.width;
+  const h = imageData.height;
+  const d = imageData.data;
+  const values = [];
+  const red = [];
+  const green = [];
+  const blue = [];
+  const step = Math.max(8, Math.round(Math.min(w, h) / 70));
+  for (let y = step / 2; y < h; y += step) {
+    for (let x = step / 2; x < w; x += step) {
+      const dx = x - ballX;
+      const dy = y - ballY;
+      if (dx * dx + dy * dy <= excludeRadius * excludeRadius) continue;
+      const index = (Math.floor(y) * w + Math.floor(x)) * 4;
+      const r = d[index], g = d[index + 1], b = d[index + 2];
+      const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+      if (luminance >= WATER_STRIP_WHITE_LUMINANCE && chroma <= WATER_STRIP_WHITE_CHROMA) {
+        continue;
+      }
+      values.push(luminance);
+      const total = Math.max(1, r + g + b);
+      red.push(r / total);
+      green.push(g / total);
+      blue.push(b / total);
+    }
+  }
+  return values.length > 20
+    ? {
+        brightness: medianValue(values),
+        rn: medianValue(red),
+        gn: medianValue(green),
+        bn: medianValue(blue)
+      }
+    : { brightness: 100, rn: 1 / 3, gn: 1 / 3, bn: 1 / 3 };
+}
+
+function measureFixedWaterRegions(
+  imageData,
+  ballId,
+  ballX,
+  ballY,
+  ballDiameter,
+  frameIndex
+) {
+  const w = imageData.width;
+  const h = imageData.height;
+  const d = imageData.data;
+  if (!waterRegions[ballId]) {
+    waterRegions[ballId] = buildFixedWaterRegions(w, h, ballX, ballY, ballDiameter);
+  }
+  const regions = waterRegions[ballId];
+  const registration = estimateWaterRegistration(
+    imageData,
+    ballId,
+    ballX,
+    ballY,
+    ballDiameter,
+    frameIndex
+  );
+  const tetherLines = detectTetherLines(
+    imageData,
+    ballX,
+    ballY,
+    ballDiameter
+  );
   const length = clampValue(
     w * WATER_STRIP_LENGTH_RATIO,
     WATER_STRIP_MIN_LENGTH_PX,
@@ -426,62 +1006,116 @@ function meanWaterStripBrightness(imageData, centerX, centerY, ballDiameter) {
     WATER_STRIP_BALL_EXCLUDE_RADIUS_PX,
     Math.max(1, ballDiameter) * 1.5
   );
+  const globalModel = globalWaterModel(
+    imageData,
+    ballX,
+    ballY,
+    excludeRadius
+  );
+  const globalBrightness = globalModel.brightness;
   const out = [];
 
-  for (
-    let angleDeg = WATER_STRIP_ANGLE_MIN_DEG;
-    angleDeg <= WATER_STRIP_ANGLE_MAX_DEG;
-    angleDeg++
-  ) {
-    const theta = (angleDeg * Math.PI) / 180;
-    const ux = Math.cos(theta);
-    const uy = Math.sin(theta);
-    const vx = -uy;
-    const vy = ux;
-    const pixels = [];
+  for (let regionIndex = 0; regionIndex < regions.length; regionIndex++) {
+    const region = regions[regionIndex];
+    const registeredX = region.x + registration.x;
+    const registeredY = region.y + registration.y;
+    for (
+      let angleDeg = WATER_STRIP_ANGLE_MIN_DEG;
+      angleDeg <= WATER_STRIP_ANGLE_MAX_DEG;
+      angleDeg++
+    ) {
+      const theta = (angleDeg * Math.PI) / 180;
+      const ux = Math.cos(theta);
+      const uy = Math.sin(theta);
+      const vx = -uy;
+      const vy = ux;
+      const pixels = [];
+      let attemptedPixels = 0;
+      let tetherMaskedPixels = 0;
 
-    for (let s = -length / 2; s <= length / 2; s += 2) {
-      for (let n = -thickness / 2; n <= thickness / 2; n += 2) {
-        const x = Math.round(centerX + ux * s + vx * n);
-        const y = Math.round(centerY + uy * s + vy * n);
-        if (x < 0 || y < 0 || x >= w || y >= h) continue;
-        const dx = x - centerX;
-        const dy = y - centerY;
-        if (dx * dx + dy * dy <= excludeRadius * excludeRadius) continue;
+      for (let s = -length / 2; s <= length / 2; s += 2) {
+        for (let n = -thickness / 2; n <= thickness / 2; n += 2) {
+          attemptedPixels++;
+          const x = Math.round(registeredX + ux * s + vx * n);
+          const y = Math.round(registeredY + uy * s + vy * n);
+          if (x < 0 || y < 0 || x >= w || y >= h) continue;
+          const dx = x - ballX;
+          const dy = y - ballY;
+          if (dx * dx + dy * dy <= excludeRadius * excludeRadius) continue;
+          if (pointNearTether(x, y, ballX, ballY, tetherLines)) {
+            tetherMaskedPixels++;
+            continue;
+          }
 
-        const i = (y * w + x) * 4;
-        const r = d[i];
-        const g = d[i + 1];
-        const b = d[i + 2];
-        const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        const total = Math.max(1, r + g + b);
-        pixels.push({
-          r: r,
-          g: g,
-          b: b,
-          lum: lum,
-          rn: r / total,
-          gn: g / total,
-          bn: b / total
-        });
+          const i = (y * w + x) * 4;
+          const r = d[i];
+          const g = d[i + 1];
+          const b = d[i + 2];
+          const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+          const total = Math.max(1, r + g + b);
+          pixels.push({
+            r: r,
+            g: g,
+            b: b,
+            lum: lum,
+            rn: r / total,
+            gn: g / total,
+            bn: b / total,
+            s: s
+          });
+        }
       }
-    }
 
-    if (pixels.length > 20) {
-      const waterCandidates = pixels.filter(function(pixel) {
-        const chroma = Math.max(pixel.r, pixel.g, pixel.b) -
-          Math.min(pixel.r, pixel.g, pixel.b);
-        return !(
-          pixel.lum >= WATER_STRIP_WHITE_LUMINANCE &&
-          chroma <= WATER_STRIP_WHITE_CHROMA
-        );
+      if (pixels.length <= 20 || attemptedPixels <= 20) continue;
+
+      const stripByS = {};
+      pixels.forEach(function(pixel) {
+        const key = String(pixel.s);
+        if (!stripByS[key]) stripByS[key] = [];
+        stripByS[key].push(pixel);
       });
-      const colorBase = waterCandidates.length > 20
-        ? waterCandidates
-        : pixels;
-      const baseRn = medianValue(colorBase.map(function(pixel) { return pixel.rn; }));
-      const baseGn = medianValue(colorBase.map(function(pixel) { return pixel.gn; }));
-      const baseBn = medianValue(colorBase.map(function(pixel) { return pixel.bn; }));
+      const stripColumns = Object.keys(stripByS)
+        .map(function(key) {
+          const column = stripByS[key];
+          return {
+            s: Number(key),
+            lum: medianValue(column.map(function(pixel) { return pixel.lum; })),
+            rn: medianValue(column.map(function(pixel) { return pixel.rn; })),
+            gn: medianValue(column.map(function(pixel) { return pixel.gn; })),
+            bn: medianValue(column.map(function(pixel) { return pixel.bn; }))
+          };
+        })
+        .sort(function(a, b) { return a.s - b.s; });
+      const staticColumns = {};
+      if (registration.confidence >= WATER_REGISTRATION_MIN_CONFIDENCE) {
+        for (let columnIndex = 0; columnIndex < stripColumns.length; columnIndex++) {
+          const column = stripColumns[columnIndex];
+          const previous = stripColumns[Math.max(0, columnIndex - 1)];
+          const next = stripColumns[Math.min(stripColumns.length - 1, columnIndex + 1)];
+          const edge = Math.max(
+            Math.abs(column.lum - previous.lum),
+            Math.abs(next.lum - column.lum)
+          );
+          const colorDistance = Math.sqrt(
+            Math.pow(column.rn - globalModel.rn, 2) +
+            Math.pow(column.gn - globalModel.gn, 2) +
+            Math.pow(column.bn - globalModel.bn, 2)
+          );
+          const modelKey =
+            region.id + ':' + angleDeg + ':' + Math.round(column.s);
+          if (updateStaticWaterModel(
+            ballId,
+            modelKey,
+            column.lum - globalBrightness,
+            colorDistance > 0.1,
+            edge
+          )) {
+            staticColumns[String(column.s)] = true;
+          }
+        }
+      }
+
+      let staticMaskedPixels = 0;
       const clean = pixels.filter(function(pixel) {
         const chroma = Math.max(pixel.r, pixel.g, pixel.b) -
           Math.min(pixel.r, pixel.g, pixel.b);
@@ -489,13 +1123,17 @@ function meanWaterStripBrightness(imageData, centerX, centerY, ballDiameter) {
           pixel.lum >= WATER_STRIP_WHITE_LUMINANCE &&
           chroma <= WATER_STRIP_WHITE_CHROMA;
         const colorDistance = Math.sqrt(
-          Math.pow(pixel.rn - baseRn, 2) +
-          Math.pow(pixel.gn - baseGn, 2) +
-          Math.pow(pixel.bn - baseBn, 2)
+          Math.pow(pixel.rn - globalModel.rn, 2) +
+          Math.pow(pixel.gn - globalModel.gn, 2) +
+          Math.pow(pixel.bn - globalModel.bn, 2)
         );
-        return !nearWhite && colorDistance <= WATER_STRIP_COLOR_DISTANCE;
+        const staticContaminant =
+          staticColumns[String(pixel.s)] === true ||
+          colorDistance > WATER_STRIP_COLOR_DISTANCE;
+        if (staticContaminant) staticMaskedPixels++;
+        return !nearWhite && !staticContaminant;
       });
-      const usableFraction = clean.length / pixels.length;
+      const usableFraction = clean.length / attemptedPixels;
       if (
         clean.length <= 20 ||
         usableFraction < WATER_STRIP_MIN_USABLE_FRACTION
@@ -504,18 +1142,52 @@ function meanWaterStripBrightness(imageData, centerX, centerY, ballDiameter) {
       }
 
       const luminances = clean.map(function(pixel) { return pixel.lum; });
-      const brightness = medianValue(luminances);
+      const rawBrightness = medianValue(luminances);
       let sumSq = 0;
       for (let i = 0; i < luminances.length; i++) {
-        const delta = luminances[i] - brightness;
+        const delta = luminances[i] - rawBrightness;
         sumSq += delta * delta;
       }
+      const luminanceByS = {};
+      clean.forEach(function(pixel) {
+        const key = String(pixel.s);
+        if (!luminanceByS[key]) luminanceByS[key] = [];
+        luminanceByS[key].push(pixel.lum);
+      });
+      const ordered = Object.keys(luminanceByS)
+        .map(function(key) {
+          return { s: Number(key), lum: medianValue(luminanceByS[key]) };
+        })
+        .sort(function(a, b) { return a.s - b.s; });
+      let edgeSum = 0;
+      let edgeCount = 0;
+      for (let i = 1; i < ordered.length; i++) {
+        const ds = ordered[i].s - ordered[i - 1].s;
+        if (ds > 0 && ds <= 4) {
+          edgeSum += Math.abs(ordered[i].lum - ordered[i - 1].lum);
+          edgeCount++;
+        }
+      }
+      const normalizedBrightness =
+        (rawBrightness - globalBrightness) / Math.max(12, globalBrightness);
+      const edgeEnergy =
+        (edgeCount > 0 ? edgeSum / edgeCount : 0) /
+        Math.max(20, globalBrightness);
       out.push({
+        regionId: region.id,
         angleDeg: angleDeg,
-        brightness: brightness,
+        brightness: normalizedBrightness + 0.2 * edgeEnergy,
+        rawBrightness: rawBrightness,
+        globalBrightness: globalBrightness,
+        edgeEnergy: edgeEnergy,
         contrast: Math.sqrt(sumSq / clean.length),
         pixels: clean.length,
-        usableFraction: usableFraction
+        usableFraction: usableFraction,
+        registrationX: registration.x,
+        registrationY: registration.y,
+        registrationConfidence: registration.confidence,
+        tetherMaskedFraction: tetherMaskedPixels / attemptedPixels,
+        staticMaskedFraction: staticMaskedPixels / attemptedPixels
       });
     }
   }
@@ -525,8 +1197,17 @@ function meanWaterStripBrightness(imageData, centerX, centerY, ballDiameter) {
 
 // ---- BEST BLOB SELECTION ----
 
-function predictedDetection(prevDetection, frameIndex) {
+function predictedDetection(prevDetection, frameIndex, timeSec) {
   if (!prevDetection) return null;
+  if (Number.isFinite(timeSec) && Number.isFinite(prevDetection.timeSec)) {
+    const dtSec = timeSec - prevDetection.timeSec;
+    if (!(dtSec > 0) || dtSec > MAX_PREDICTION_GAP_SEC) return null;
+    return {
+      x: prevDetection.x + (prevDetection.vx || 0) * dtSec,
+      y: prevDetection.y + (prevDetection.vy || 0) * dtSec,
+      dt: Math.max(1, dtSec * ${ANALYSIS_FRAME_RATE})
+    };
+  }
   const prevFrame = Number.isFinite(prevDetection.frameIndex)
     ? prevDetection.frameIndex
     : frameIndex - 1;
@@ -544,6 +1225,7 @@ function blobPassesTrackGate(
   fullToCanvasX,
   fullToCanvasY,
   frameIndex,
+  timeSec,
   fullW,
   fullH
 ) {
@@ -553,7 +1235,8 @@ function blobPassesTrackGate(
   }
   if (!prevDetection || prevDetection.confidence < 0.2) return true;
 
-  const pred = predictedDetection(prevDetection, frameIndex);
+  const pred = predictedDetection(prevDetection, frameIndex, timeSec);
+  if (!pred) return true;
   const predX = pred.x * fullToCanvasX;
   const predY = pred.y * fullToCanvasY;
   const dist = Math.sqrt(
@@ -573,16 +1256,21 @@ function blobPassesTrackGate(
   return sizeRatio >= MIN_TRACK_SIZE_RATIO && sizeRatio <= MAX_TRACK_SIZE_RATIO;
 }
 
-function updateTrack(ballId, result, frameIndex) {
+function updateTrack(ballId, result, frameIndex, timeSec) {
   const prev = lastDetections[ballId] || null;
   const prevFrame =
     prev && Number.isFinite(prev.frameIndex) ? prev.frameIndex : frameIndex - 1;
-  const dt = Math.max(1, frameIndex - prevFrame);
+  const hasRealTime =
+    prev && Number.isFinite(timeSec) && Number.isFinite(prev.timeSec);
+  const dt = hasRealTime
+    ? Math.max(0.001, timeSec - prev.timeSec)
+    : Math.max(1, frameIndex - prevFrame);
   const rawVx = prev ? (result.x - prev.x) / dt : 0;
   const rawVy = prev ? (result.y - prev.y) / dt : 0;
   result.vx = prev ? 0.65 * (prev.vx || 0) + 0.35 * rawVx : rawVx;
   result.vy = prev ? 0.65 * (prev.vy || 0) + 0.35 * rawVy : rawVy;
   result.frameIndex = frameIndex;
+  result.timeSec = Number.isFinite(timeSec) ? timeSec : null;
   result.misses = 0;
   lastDetections[ballId] = result;
   return result;
@@ -599,13 +1287,14 @@ function markTrackMiss(ballId) {
   }
 }
 
-function resultPassesTrackGate(result, prevDetection, frameIndex, fullW, fullH) {
+function resultPassesTrackGate(result, prevDetection, frameIndex, timeSec, fullW, fullH) {
   if (result.pixelDiameter > Math.min(fullW, fullH) * MAX_REASONABLE_DIAMETER_RATIO) {
     return false;
   }
   if (!prevDetection || prevDetection.confidence < 0.2) return true;
 
-  const pred = predictedDetection(prevDetection, frameIndex);
+  const pred = predictedDetection(prevDetection, frameIndex, timeSec);
+  if (!pred) return true;
   const dist = Math.sqrt(
     Math.pow(result.x - pred.x, 2) +
     Math.pow(result.y - pred.y, 2)
@@ -623,13 +1312,8 @@ function resultPassesTrackGate(result, prevDetection, frameIndex, fullW, fullH) 
   return sizeRatio >= MIN_TRACK_SIZE_RATIO && sizeRatio <= MAX_TRACK_SIZE_RATIO;
 }
 
-function selectBestBlob(blobs, prevDetection, fullToCanvasX, fullToCanvasY, frameIndex, fullW, fullH) {
-  if (blobs.length === 0) return null;
-
-  // Score each blob
-  let bestScore = -Infinity;
-  let bestBlob = null;
-
+function rankBlobs(blobs, prevDetection, fullToCanvasX, fullToCanvasY, frameIndex, timeSec, fullW, fullH) {
+  const ranked = [];
   for (const blob of blobs) {
     if (
       !blobPassesTrackGate(
@@ -638,6 +1322,7 @@ function selectBestBlob(blobs, prevDetection, fullToCanvasX, fullToCanvasY, fram
         fullToCanvasX,
         fullToCanvasY,
         frameIndex,
+        timeSec,
         fullW,
         fullH
       )
@@ -659,29 +1344,27 @@ function selectBestBlob(blobs, prevDetection, fullToCanvasX, fullToCanvasY, fram
 
     // Motion prediction: prefer blobs near previous detection
     if (prevDetection) {
-      const pred = predictedDetection(prevDetection, frameIndex);
-      const predX = pred.x * fullToCanvasX;
-      const predY = pred.y * fullToCanvasY;
-      const dist = Math.sqrt(
-        Math.pow(blob.cx - predX, 2) +
-        Math.pow(blob.cy - predY, 2)
-      );
-      // Strong bonus for being close to predicted position
-      score += Math.max(0, 50 - dist * 0.5);
+      const pred = predictedDetection(prevDetection, frameIndex, timeSec);
+      if (pred) {
+        const predX = pred.x * fullToCanvasX;
+        const predY = pred.y * fullToCanvasY;
+        const dist = Math.sqrt(
+          Math.pow(blob.cx - predX, 2) +
+          Math.pow(blob.cy - predY, 2)
+        );
+        score += Math.max(0, 50 - dist * 0.5);
+      }
     }
-
-    if (score > bestScore) {
-      bestScore = score;
-      bestBlob = blob;
-    }
+    score += Math.min(20, blob.meanColorScore * 500);
+    ranked.push({ blob: blob, score: score });
   }
-
-  return bestBlob;
+  ranked.sort(function(a, b) { return b.score - a.score; });
+  return ranked.slice(0, 4).map(function(item) { return item.blob; });
 }
 
 // ---- MULTI-SCALE DETECTION ----
 
-function detectAtScale(canvas, ctx, profile, prevDetection, fullW, fullH, frameIndex) {
+function detectAtScale(canvas, ctx, profile, prevDetection, fullW, fullH, frameIndex, timeSec) {
   const w = canvas.width;
   const h = canvas.height;
   const fullToCanvasX = w / fullW;
@@ -700,15 +1383,23 @@ function detectAtScale(canvas, ctx, profile, prevDetection, fullW, fullH, frameI
 
   // Find blobs (minimum size scales with resolution)
   const minBlobSize = Math.max(2, Math.round(w / 160));
-  const blobs = findBlobs(cleaned, bp.width, bp.height, minBlobSize);
+  const blobs = findBlobs(
+    cleaned,
+    bp.width,
+    bp.height,
+    minBlobSize,
+    bp.mask,
+    bp.scores
+  );
 
   // Select best blob
-  return selectBestBlob(
+  return rankBlobs(
     blobs,
     prevDetection,
     fullToCanvasX,
     fullToCanvasY,
     frameIndex,
+    timeSec,
     fullW,
     fullH
   );
@@ -716,36 +1407,45 @@ function detectAtScale(canvas, ctx, profile, prevDetection, fullW, fullH, frameI
 
 // ---- MAIN DETECTION PIPELINE ----
 
-function detectBall(profile, ballId, fullW, fullH, frameIndex) {
+function detectBall(profile, ballId, fullW, fullH, frameIndex, timeSec) {
   const prev = lastDetections[ballId] || null;
+  const activeProfile = adaptiveProfiles[ballId] || profile;
 
   // Scale 1: Low res (160px) — fast broad search
   lowCanvas.width = 160;
   lowCanvas.height = Math.round(fullH * (160 / fullW));
   lowCtx.drawImage(mainCanvas, 0, 0, lowCanvas.width, lowCanvas.height);
-  const lowBlob = detectAtScale(lowCanvas, lowCtx, profile, prev, fullW, fullH, frameIndex);
-
-  if (!lowBlob) {
-    // Scale 2: Medium res (320px) — catches smaller balls
-    medCanvas.width = 320;
-    medCanvas.height = Math.round(fullH * (320 / fullW));
-    medCtx.drawImage(mainCanvas, 0, 0, medCanvas.width, medCanvas.height);
-    const medBlob = detectAtScale(medCanvas, medCtx, profile, prev, fullW, fullH, frameIndex);
-
-    if (!medBlob) {
-      markTrackMiss(ballId);
-      return null;
-    }
-
-    // Refine at full res around medium detection
-    return refineDetection(medBlob, 320 / fullW, fullW, fullH, profile, ballId, frameIndex, prev);
+  const lowBlobs = detectAtScale(
+    lowCanvas, lowCtx, activeProfile, prev, fullW, fullH, frameIndex, timeSec
+  );
+  for (let idx = 0; idx < lowBlobs.length; idx++) {
+    const result = refineDetection(
+      lowBlobs[idx], 160 / fullW, fullW, fullH, activeProfile,
+      ballId, frameIndex, timeSec, prev
+    );
+    if (result) return result;
   }
 
-  // Refine at full res around low-res detection
-  return refineDetection(lowBlob, 160 / fullW, fullW, fullH, profile, ballId, frameIndex, prev);
+  // Medium pass is both a small-ball fallback and a second chance when the
+  // highest-ranked coarse candidate failed full-resolution circle gates.
+  medCanvas.width = 320;
+  medCanvas.height = Math.round(fullH * (320 / fullW));
+  medCtx.drawImage(mainCanvas, 0, 0, medCanvas.width, medCanvas.height);
+  const medBlobs = detectAtScale(
+    medCanvas, medCtx, activeProfile, prev, fullW, fullH, frameIndex, timeSec
+  );
+  for (let idx = 0; idx < medBlobs.length; idx++) {
+    const result = refineDetection(
+      medBlobs[idx], 320 / fullW, fullW, fullH, activeProfile,
+      ballId, frameIndex, timeSec, prev
+    );
+    if (result) return result;
+  }
+  markTrackMiss(ballId);
+  return null;
 }
 
-function refineDetection(blob, scale, fullW, fullH, profile, ballId, frameIndex, prevDetection) {
+function refineDetection(blob, scale, fullW, fullH, profile, ballId, frameIndex, timeSec, prevDetection) {
   // Map to full-res coordinates
   const fullX = Math.round(blob.cx / scale);
   const fullY = Math.round(blob.cy / scale);
@@ -772,21 +1472,10 @@ function refineDetection(blob, scale, fullW, fullH, profile, ballId, frameIndex,
   // so noise risk is low.
   const cleaned = dilate(bp.mask, bp.width, bp.height, 1);
 
-  const blobs = findBlobs(cleaned, bp.width, bp.height, 3);
+  const blobs = findBlobs(cleaned, bp.width, bp.height, 3, bp.mask, bp.scores);
 
   if (blobs.length === 0) {
-    // Fall back to low-res detection
-    const result = {
-      x: fullX,
-      y: fullY,
-      pixelDiameter: estDiam,
-      confidence: 0.15
-    };
-    if (!resultPassesTrackGate(result, prevDetection, frameIndex, fullW, fullH)) {
-      markTrackMiss(ballId);
-      return null;
-    }
-    return updateTrack(ballId, result, frameIndex);
+    return null;
   }
 
   // Pick the most circular, largest blob
@@ -796,24 +1485,124 @@ function refineDetection(blob, scale, fullW, fullH, profile, ballId, frameIndex,
     return scoreB - scoreA;
   });
 
-  const best = blobs[0];
-  const confidence = Math.min(
-    best.circularity * best.aspectRatio * Math.min(best.area / 100, 1),
-    1
-  );
+  const sp = getSensParams(profile);
+  for (let idx = 0; idx < Math.min(5, blobs.length); idx++) {
+    const candidate = blobs[idx];
+    const circle = refineBlobCircleFromMask(
+      bp.mask,
+      bp.width,
+      bp.height,
+      candidate
+    );
+    const radius = circle.diameter / 2;
+    const relativeResidual = circle.residualPx / Math.max(1, radius);
+    if (
+      candidate.aspectRatio < 0.4 ||
+      candidate.circularity < 0.18 ||
+      circle.edgeCoverage < 0.2 ||
+      relativeResidual > 0.75
+    ) {
+      continue;
+    }
+    const residualScore = Math.max(0, 1 - relativeResidual / 0.5);
+    const colorScore = Math.min(
+      1,
+      candidate.meanColorScore / Math.max(0.001, sp.scoreThresh * 4)
+    );
+    const sizeScore = Math.min(1, candidate.area / 80);
+    const confidence = Math.max(
+      0,
+      Math.min(
+        1,
+        0.25 * candidate.circularity +
+          0.15 * candidate.aspectRatio +
+          0.2 * residualScore +
+          0.15 * circle.edgeCoverage +
+          0.15 * colorScore +
+          0.1 * sizeScore
+      )
+    );
+    const result = {
+      x: cropX + circle.x,
+      y: cropY + circle.y,
+      pixelDiameter: circle.diameter,
+      confidence: confidence,
+      localizationUncertaintyPx: circle.localizationUncertaintyPx,
+      radiusUncertaintyPx: circle.radiusUncertaintyPx,
+      circularity: candidate.circularity,
+      circleResidualPx: circle.residualPx
+    };
 
-  const result = {
-    x: cropX + best.cx,
-    y: cropY + best.cy,
-    pixelDiameter: refineBlobDiameterFromMask(cleaned, bp.width, bp.height, best),
-    confidence: confidence
-  };
-
-  if (!resultPassesTrackGate(result, prevDetection, frameIndex, fullW, fullH)) {
-    markTrackMiss(ballId);
-    return null;
+    if (!resultPassesTrackGate(
+      result, prevDetection, frameIndex, timeSec, fullW, fullH
+    )) {
+      continue;
+    }
+    return updateTrack(ballId, result, frameIndex, timeSec);
   }
-  return updateTrack(ballId, result, frameIndex);
+  return null;
+}
+
+function blendArray(base, observed, rate) {
+  if (!base || !observed || base.length !== observed.length) return base || observed;
+  return base.map(function(value, idx) {
+    return value * (1 - rate) + observed[idx] * rate;
+  });
+}
+
+function adaptBallProfile(ballId, registeredProfile, imageData, detection) {
+  if (
+    !detection ||
+    detection.confidence < 0.78 ||
+    detection.radiusUncertaintyPx > detection.pixelDiameter * 0.12
+  ) return;
+  const current = adaptiveProfiles[ballId] || registeredProfile;
+  const observed = buildProfile(
+    imageData,
+    detection.x,
+    detection.y,
+    Math.max(3, detection.pixelDiameter / 2),
+    current.sensitivity || 'med'
+  );
+  if (!observed || !observed.foregroundChromaticMean) return;
+  const rate = 0.03;
+  adaptiveProfiles[ballId] = {
+    ...current,
+    hueHist: blendArray(current.hueHist, observed.hueHist, rate),
+    satRange: [
+      current.satRange[0] * (1 - rate) + observed.satRange[0] * rate,
+      current.satRange[1] * (1 - rate) + observed.satRange[1] * rate
+    ],
+    valRange: [
+      current.valRange[0] * (1 - rate) + observed.valRange[0] * rate,
+      current.valRange[1] * (1 - rate) + observed.valRange[1] * rate
+    ],
+    foregroundChromaticMean: blendArray(
+      current.foregroundChromaticMean,
+      observed.foregroundChromaticMean,
+      rate
+    ),
+    foregroundChromaticStd: blendArray(
+      current.foregroundChromaticStd,
+      observed.foregroundChromaticStd,
+      rate
+    ),
+    backgroundChromaticMean: blendArray(
+      current.backgroundChromaticMean,
+      observed.backgroundChromaticMean,
+      rate
+    ),
+    backgroundChromaticStd: blendArray(
+      current.backgroundChromaticStd,
+      observed.backgroundChromaticStd,
+      rate
+    ),
+    backgroundHueHist: blendArray(
+      current.backgroundHueHist,
+      observed.backgroundHueHist,
+      rate
+    )
+  };
 }
 
 // ---- MESSAGE HANDLER ----
@@ -855,7 +1644,14 @@ window.addEventListener('message', function(e) {
     if (msg.type === 'detect') {
       const results = [];
       for (const ball of msg.balls) {
-        const det = detectBall(ball.profile, ball.id, mainCanvas.width, mainCanvas.height, msg.frameIndex);
+        const det = detectBall(
+          ball.profile,
+          ball.id,
+          mainCanvas.width,
+          mainCanvas.height,
+          msg.frameIndex,
+          msg.timeSec
+        );
         results.push({
           ballId: ball.id,
           detection: det
@@ -878,15 +1674,29 @@ window.addEventListener('message', function(e) {
         const results = [];
         const stripSignals = [];
         for (const ball of msg.balls) {
-          const det = detectBall(ball.profile, ball.id, mainCanvas.width, mainCanvas.height, msg.frameIndex);
-          if (det) {
+          const det = detectBall(
+            ball.profile,
+            ball.id,
+            mainCanvas.width,
+            mainCanvas.height,
+            msg.frameIndex,
+            msg.timeSec
+          );
+          adaptBallProfile(ball.id, ball.profile, imageData, det);
+          if (
+            det &&
+            (!Number.isFinite(msg.timeSec) ||
+              msg.timeSec < WATER_STRIP_ANALYSIS_END_SEC)
+          ) {
             stripSignals.push({
               ballId: ball.id,
-              samples: meanWaterStripBrightness(
+              samples: measureFixedWaterRegions(
                 imageData,
+                ball.id,
                 det.x,
                 det.y,
-                det.pixelDiameter
+                det.pixelDiameter,
+                msg.frameIndex
               )
             });
           }
@@ -913,6 +1723,10 @@ window.addEventListener('message', function(e) {
 
     if (msg.type === 'resetTracking') {
       lastDetections = {};
+      adaptiveProfiles = {};
+      waterRegions = {};
+      waterRegistration = {};
+      staticWaterModels = {};
       window.ReactNativeWebView.postMessage(JSON.stringify({
         type: 'trackingReset'
       }));
@@ -925,6 +1739,7 @@ window.addEventListener('message', function(e) {
         pixelDiameter: msg.pixelDiameter,
         confidence: 0.8,
         frameIndex: msg.frameIndex || 0,
+        timeSec: Number.isFinite(msg.timeSec) ? msg.timeSec : null,
         vx: 0,
         vy: 0,
         misses: 0
@@ -1064,17 +1879,27 @@ export async function detectBalls(
   webview: RefObject<WebView | null>,
   frameUri: string,
   balls: { id: number; profile: ColorProfile }[],
-  frameIndex: number
+  frameIndex: number,
+  timeSec?: number
 ): Promise<{
   results: { ballId: number; detection: Detection | null }[];
   stripSignals: {
     ballId: number;
     samples: {
+      regionId: string;
       angleDeg: number;
       brightness: number;
+      rawBrightness: number;
+      globalBrightness: number;
+      edgeEnergy: number;
       contrast: number;
       pixels: number;
       usableFraction: number;
+      registrationX?: number;
+      registrationY?: number;
+      registrationConfidence?: number;
+      tetherMaskedFraction?: number;
+      staticMaskedFraction?: number;
     }[];
   }[];
 }> {
@@ -1083,7 +1908,7 @@ export async function detectBalls(
   // One bridge round-trip per frame: load + detect in a single message.
   const result = await sendAndWait(
     webview,
-    { type: "loadAndDetect", base64, balls, frameIndex },
+    { type: "loadAndDetect", base64, balls, frameIndex, timeSec },
     "detections",
     30000
   );
@@ -1110,11 +1935,20 @@ export async function seedTracking(
   x: number,
   y: number,
   pixelDiameter: number,
-  frameIndex: number = 0
+  frameIndex: number = 0,
+  timeSec?: number
 ): Promise<void> {
   await sendAndWait(
     webview,
-    { type: "seedTracking", ballId, x, y, pixelDiameter, frameIndex },
+    {
+      type: "seedTracking",
+      ballId,
+      x,
+      y,
+      pixelDiameter,
+      frameIndex,
+      timeSec,
+    },
     "trackingSeeded"
   );
 }

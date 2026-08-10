@@ -9,6 +9,7 @@ import {
   StyleSheet,
   Alert,
   ActivityIndicator,
+  useWindowDimensions,
 } from "react-native";
 import * as ImagePicker from "expo-image-picker";
 import { WebView } from "react-native-webview";
@@ -42,6 +43,7 @@ export default function BallRegisterScreen() {
   const router = useRouter();
   const params = useLocalSearchParams();
   const { t } = useTranslation();
+  const { width: viewportWidth } = useWindowDimensions();
   const webviewRef = useRef<WebView>(null);
   const scrollRef = useRef<ScrollView>(null);
 
@@ -62,6 +64,10 @@ export default function BallRegisterScreen() {
   const [ball, setBall] = useState<RegisteredBall | null>(null);
   const [sensitivity, setSensitivity] = useState<'low' | 'med' | 'high'>('med');
   const [tapMarker, setTapMarker] = useState<TapMarker | null>(null);
+  const [edgeMarker, setEdgeMarker] = useState<TapMarker | null>(null);
+  const photoViewportWidth = Math.max(280, viewportWidth - 32);
+  const photoZoomWidth = Math.max(640, photoViewportWidth * 2);
+  const photoZoomHeight = 600;
 
   async function takePhoto() {
     try {
@@ -79,9 +85,10 @@ export default function BallRegisterScreen() {
         setEngineReady(false);
         setCurrentPhoto(uri);
         setTapMarker(null);
+        setEdgeMarker(null);
         setStep("loading");
       }
-    } catch (e) {
+    } catch {
       Alert.alert(t("ballRegister.err_title"), t("ballRegister.err_could_not_take"));
     }
   }
@@ -106,7 +113,7 @@ export default function BallRegisterScreen() {
         if (cancelled) return;
         setImgDims(dims);
         setStep("tap");
-      } catch (e) {
+      } catch {
         if (cancelled) return;
         Alert.alert(t("ballRegister.err_title"), t("ballRegister.err_could_not_load"));
         setStep("photo");
@@ -116,7 +123,7 @@ export default function BallRegisterScreen() {
     return () => {
       cancelled = true;
     };
-  }, [engineReady, currentPhoto, step]);
+  }, [engineReady, currentPhoto, step, t]);
 
   function onWebViewMsg(event: any) {
     handleVisionMessage(event);
@@ -134,22 +141,15 @@ export default function BallRegisterScreen() {
 
     const { locationX, locationY } = event.nativeEvent;
 
-    // Map display coordinates to image coordinates. The Pressable is now
-    // 2x the old display size (sized via styles.photoZoom) so the user
-    // can tap small balls more precisely; locationX/Y are local to the
-    // 760x600 Pressable regardless of how the user scrolled within it.
-    const containerWidth = 760;
-    const containerHeight = 600;
-
     const scale = Math.min(
-      containerWidth / imgDims.width,
-      containerHeight / imgDims.height
+      photoZoomWidth / imgDims.width,
+      photoZoomHeight / imgDims.height
     );
 
     const displayedWidth = imgDims.width * scale;
     const displayedHeight = imgDims.height * scale;
-    const offsetX = (containerWidth - displayedWidth) / 2;
-    const offsetY = (containerHeight - displayedHeight) / 2;
+    const offsetX = (photoZoomWidth - displayedWidth) / 2;
+    const offsetY = (photoZoomHeight - displayedHeight) / 2;
 
     const imgX = Math.round((locationX - offsetX) / scale);
     const imgY = Math.round((locationY - offsetY) / scale);
@@ -161,26 +161,49 @@ export default function BallRegisterScreen() {
       );
       return;
     }
-    setTapMarker({
+    const marker = {
       imgX,
       imgY,
       displayX: offsetX + imgX * scale,
       displayY: offsetY + imgY * scale,
-    });
+    };
+    const existingRadius =
+      tapMarker && edgeMarker
+        ? Math.hypot(
+            edgeMarker.imgX - tapMarker.imgX,
+            edgeMarker.imgY - tapMarker.imgY
+          )
+        : 0;
+    if (!tapMarker || (edgeMarker && existingRadius >= 3)) {
+      setTapMarker(marker);
+      setEdgeMarker(null);
+    } else {
+      setEdgeMarker(marker);
+    }
   }
 
+  const selectedRadius =
+    tapMarker && edgeMarker
+      ? Math.hypot(
+          edgeMarker.imgX - tapMarker.imgX,
+          edgeMarker.imgY - tapMarker.imgY
+        )
+      : 0;
+  const validCircle = selectedRadius >= 3;
+
   async function confirmBallPosition() {
-    if (!engineReady || !tapMarker || detecting) return;
+    if (!engineReady || !tapMarker || !validCircle || detecting) return;
 
     setDetecting(true);
 
     try {
-      // Sample with larger radius (25px) for better histogram
+      // The user-drawn circle is the foreground ball. The vision engine also
+      // samples a surrounding ring so water/background colors are learned.
       const profile = await sampleColor(
         webviewRef,
         tapMarker.imgX,
         tapMarker.imgY,
-        25,
+        selectedRadius,
         sensitivity
       );
 
@@ -238,6 +261,7 @@ export default function BallRegisterScreen() {
     setCurrentPhoto(null);
     setImgDims(null);
     setTapMarker(null);
+    setEdgeMarker(null);
     setStep("photo");
   }
 
@@ -327,7 +351,11 @@ export default function BallRegisterScreen() {
         {step === "tap" && currentPhoto && (
           <View>
             <Text style={styles.subtitle}>
-              {t("ballRegister.tap_center")}
+              {tapMarker
+                ? validCircle
+                  ? t("ballRegister.circle_ready")
+                  : t("ballRegister.tap_edge")
+                : t("ballRegister.tap_center")}
             </Text>
             <View style={styles.sensRow}>
               <Text style={styles.sensLabel}>{t("ballRegister.color_match")}</Text>
@@ -357,7 +385,13 @@ export default function BallRegisterScreen() {
                   style={{ flex: 1 }}
                   contentContainerStyle={{ flexGrow: 1 }}
                 >
-                  <Pressable onPress={handleTap} style={styles.photoZoom}>
+                  <Pressable
+                    onPress={handleTap}
+                    style={[
+                      styles.photoZoom,
+                      { width: photoZoomWidth, height: photoZoomHeight },
+                    ]}
+                  >
                     <Image
                       source={{ uri: currentPhoto }}
                       style={{ width: "100%", height: "100%" }}
@@ -378,6 +412,48 @@ export default function BallRegisterScreen() {
                         <View style={styles.tapCrossV} />
                       </View>
                     )}
+                    {tapMarker && validCircle && (
+                      <View
+                        pointerEvents="none"
+                        style={[
+                          styles.ballCircle,
+                          {
+                            width: selectedRadius * 2 * (
+                              Math.min(
+                                photoZoomWidth / Math.max(1, imgDims?.width ?? 1),
+                                photoZoomHeight / Math.max(1, imgDims?.height ?? 1)
+                              )
+                            ),
+                            height: selectedRadius * 2 * (
+                              Math.min(
+                                photoZoomWidth / Math.max(1, imgDims?.width ?? 1),
+                                photoZoomHeight / Math.max(1, imgDims?.height ?? 1)
+                              )
+                            ),
+                            borderRadius: selectedRadius * (
+                              Math.min(
+                                photoZoomWidth / Math.max(1, imgDims?.width ?? 1),
+                                photoZoomHeight / Math.max(1, imgDims?.height ?? 1)
+                              )
+                            ),
+                            left:
+                              tapMarker.displayX -
+                              selectedRadius *
+                                Math.min(
+                                  photoZoomWidth / Math.max(1, imgDims?.width ?? 1),
+                                  photoZoomHeight / Math.max(1, imgDims?.height ?? 1)
+                                ),
+                            top:
+                              tapMarker.displayY -
+                              selectedRadius *
+                                Math.min(
+                                  photoZoomWidth / Math.max(1, imgDims?.width ?? 1),
+                                  photoZoomHeight / Math.max(1, imgDims?.height ?? 1)
+                                ),
+                          },
+                        ]}
+                      />
+                    )}
                     {detecting && (
                       <View style={styles.detectOverlay}>
                         <ActivityIndicator color="#4fc3f7" />
@@ -393,21 +469,23 @@ export default function BallRegisterScreen() {
 
             <Pressable
               onPress={confirmBallPosition}
-              disabled={!tapMarker || detecting}
+              disabled={!validCircle || detecting}
               style={[
                 styles.confirmBtn,
-                (!tapMarker || detecting) && styles.confirmBtnDisabled,
+                (!validCircle || detecting) && styles.confirmBtnDisabled,
               ]}
             >
               <Text
                 style={[
                   styles.confirmTxt,
-                  (!tapMarker || detecting) && styles.confirmTxtDisabled,
+                  (!validCircle || detecting) && styles.confirmTxtDisabled,
                 ]}
               >
-                {tapMarker
+                {validCircle
                   ? t("ballRegister.confirm_position")
-                  : t("ballRegister.place_cursor_first")}
+                  : tapMarker
+                    ? t("ballRegister.place_edge_next")
+                    : t("ballRegister.place_cursor_first")}
               </Text>
             </Pressable>
 
@@ -585,8 +663,6 @@ const styles = StyleSheet.create({
   // 2x the visible viewport so the photo lands big enough for precise
   // ball-center taps. Inner nested ScrollViews handle pan in both axes.
   photoZoom: {
-    width: 760,
-    height: 600,
     position: "relative",
   },
   photo: { width: "100%", height: "100%" },
@@ -608,6 +684,12 @@ const styles = StyleSheet.create({
     width: 3,
     height: 46,
     backgroundColor: "#ff4d57",
+  },
+  ballCircle: {
+    position: "absolute",
+    borderWidth: 3,
+    borderColor: "#4fc3f7",
+    backgroundColor: "rgba(79, 195, 247, 0.08)",
   },
   detectOverlay: {
     position: "absolute",

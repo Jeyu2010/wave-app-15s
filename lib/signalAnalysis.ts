@@ -9,7 +9,7 @@ export type SineFit = {
   confidence: number;  // R², clamped to [0, 1]
 };
 
-export type Sample = { frameIndex: number; y: number };
+export type Sample = { frameIndex: number; timeSec?: number; y: number };
 
 export type SpectralComponent = {
   period: number;      // seconds
@@ -20,6 +20,9 @@ export type SpectralComponent = {
   confidence: number;  // single-component R², clamped to [0, 1]
   cycleCount: number;  // observed cycles in the sample window
   cycleConfidence: number; // confidence penalty for too few cycles
+  periodUncertaintySec: number; // split-window + spectral-profile estimate
+  splitPeriodDifferenceSec: number;
+  temporalCoverage: number;
 };
 
 export type MultiSineComponentFit = {
@@ -41,12 +44,120 @@ function clamp(value: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, value));
 }
 
+export function sampleTimeSeconds(sample: Sample, fps: number): number {
+  return Number.isFinite(sample.timeSec)
+    ? sample.timeSec!
+    : sample.frameIndex / fps;
+}
+
 function sampleTimes(samples: Sample[], fps: number): number[] {
   if (!(fps > 0) || !isFinite(fps)) {
     throw new Error("FPS must be positive");
   }
-  const t0 = samples[0].frameIndex / fps;
-  return samples.map((s) => s.frameIndex / fps - t0);
+  const t0 = sampleTimeSeconds(samples[0], fps);
+  return samples.map((sample) => sampleTimeSeconds(sample, fps) - t0);
+}
+
+export type TemporalCoverage = {
+  durationSec: number;
+  medianIntervalSec: number;
+  maxGapSec: number;
+  coverage: number;
+  gapCount: number;
+};
+
+function medianNumber(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = values.slice().sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0
+    ? (sorted[mid - 1] + sorted[mid]) / 2
+    : sorted[mid];
+}
+
+/** Measures whether detections cover the whole time window instead of one clump. */
+export function assessTemporalCoverage(
+  samples: Sample[],
+  fps: number,
+  gapThresholdSec: number = 0.75
+): TemporalCoverage {
+  if (samples.length === 0) {
+    return {
+      durationSec: 0,
+      medianIntervalSec: 0,
+      maxGapSec: 0,
+      coverage: 0,
+      gapCount: 0,
+    };
+  }
+  const times = samples.map((sample) => sampleTimeSeconds(sample, fps));
+  const intervals = times
+    .slice(1)
+    .map((time, idx) => time - times[idx])
+    .filter((dt) => Number.isFinite(dt) && dt > 0);
+  const expected = Math.max(1 / fps, medianNumber(intervals) || 1 / fps);
+  const durationSec = Math.max(
+    expected,
+    times[times.length - 1] - times[0] + expected
+  );
+  const maxGapSec = intervals.length > 0 ? Math.max(...intervals) : 0;
+  const gapCount = intervals.filter((dt) => dt > gapThresholdSec).length;
+  const coveredSec =
+    expected +
+    intervals.reduce(
+      (sum, dt) => sum + Math.min(dt, Math.max(expected * 2.5, gapThresholdSec)),
+      0
+    );
+  return {
+    durationSec,
+    medianIntervalSec: expected,
+    maxGapSec,
+    coverage: clamp(coveredSec / durationSec, 0, 1),
+    gapCount,
+  };
+}
+
+/** Splits a track so a smoothing kernel can never bridge a real detection gap. */
+export function splitSamplesAtGaps(
+  samples: Sample[],
+  fps: number,
+  maxGapSec: number = 0.75
+): Sample[][] {
+  if (samples.length === 0) return [];
+  const groups: Sample[][] = [[samples[0]]];
+  for (let idx = 1; idx < samples.length; idx++) {
+    const previousTime = sampleTimeSeconds(samples[idx - 1], fps);
+    const time = sampleTimeSeconds(samples[idx], fps);
+    if (!(time > previousTime) || time - previousTime > maxGapSec) {
+      groups.push([]);
+    }
+    groups[groups.length - 1].push(samples[idx]);
+  }
+  return groups.filter((group) => group.length > 0);
+}
+
+/** Timestamp-radius median smoothing, performed independently across gaps. */
+export function medianSmoothSamplesByTime(
+  samples: Sample[],
+  fps: number,
+  radiusSec: number,
+  maxGapSec: number = 0.75
+): Sample[] {
+  if (!(radiusSec >= 0) || !Number.isFinite(radiusSec)) {
+    throw new Error("Median smoothing radius must be non-negative");
+  }
+  return splitSamplesAtGaps(samples, fps, maxGapSec).flatMap((group) => {
+    const times = group.map((sample) => sampleTimeSeconds(sample, fps));
+    return group.map((sample, idx) => {
+      const values: number[] = [];
+      for (let other = 0; other < group.length; other++) {
+        if (Math.abs(times[other] - times[idx]) <= radiusSec) {
+          values.push(group[other].y);
+        }
+      }
+      return { ...sample, y: medianNumber(values) };
+    });
+  });
 }
 
 /**
@@ -59,7 +170,7 @@ function sampleTimes(samples: Sample[], fps: number): number[] {
 export function lowPassSamples(
   samples: Sample[],
   fps: number,
-  opts?: { sigmaSec?: number; radiusSec?: number }
+  opts?: { sigmaSec?: number; radiusSec?: number; maxGapSec?: number }
 ): Sample[] {
   if (samples.length === 0) return [];
   if (!(fps > 0) || !isFinite(fps)) {
@@ -68,6 +179,7 @@ export function lowPassSamples(
 
   const sigmaSec = opts?.sigmaSec ?? 0.5;
   const radiusSec = opts?.radiusSec ?? sigmaSec * 3;
+  const maxGapSec = opts?.maxGapSec ?? 0.75;
   if (!(sigmaSec > 0) || !isFinite(sigmaSec)) {
     throw new Error("Low-pass sigma must be positive");
   }
@@ -75,13 +187,23 @@ export function lowPassSamples(
     throw new Error("Low-pass radius must be positive");
   }
 
-  const times = samples.map((s) => s.frameIndex / fps);
+  const times = samples.map((sample) => sampleTimeSeconds(sample, fps));
+  const groupIds = new Array(samples.length).fill(0);
+  for (let idx = 1; idx < samples.length; idx++) {
+    groupIds[idx] =
+      groupIds[idx - 1] +
+      (times[idx] <= times[idx - 1] ||
+      times[idx] - times[idx - 1] > maxGapSec
+        ? 1
+        : 0);
+  }
   return samples.map((sample, idx) => {
     const centerT = times[idx];
     let weightedY = 0;
     let weightSum = 0;
 
     for (let j = 0; j < samples.length; j++) {
+      if (groupIds[j] !== groupIds[idx]) continue;
       const dt = times[j] - centerT;
       if (Math.abs(dt) > radiusSec) continue;
       const w = Math.exp(-0.5 * (dt / sigmaSec) ** 2);
@@ -90,7 +212,7 @@ export function lowPassSamples(
     }
 
     return {
-      frameIndex: sample.frameIndex,
+      ...sample,
       y: weightSum > 0 ? weightedY / weightSum : sample.y,
     };
   });
@@ -121,7 +243,7 @@ export function bandPassSamples(
     fast.reduce((sum, sample) => sum + sample.y, 0) / Math.max(fast.length, 1);
 
   return fast.map((sample, idx) => ({
-    frameIndex: sample.frameIndex,
+    ...sample,
     y: sample.y - slowTrend[idx].y + mean,
   }));
 }
@@ -164,6 +286,69 @@ function solveLinearSystem(M: number[][], b: number[]): number[] {
   return x;
 }
 
+/** Householder QR least-squares solve. Avoids squaring the condition number. */
+function solveLeastSquaresQR(design: number[][], values: number[]): number[] {
+  const rowCount = design.length;
+  const columnCount = design[0]?.length ?? 0;
+  if (columnCount === 0 || rowCount < columnCount || values.length !== rowCount) {
+    throw new Error("Least-squares system has invalid dimensions");
+  }
+  const r = design.map((row) => row.slice());
+  const qty = values.slice();
+
+  for (let column = 0; column < columnCount; column++) {
+    let norm = 0;
+    for (let row = column; row < rowCount; row++) {
+      norm = Math.hypot(norm, r[row][column]);
+    }
+    if (!(norm > 1e-12)) {
+      throw new Error("Sine fit: singular system (degenerate samples)");
+    }
+    const alpha = r[column][column] >= 0 ? -norm : norm;
+    const vector = new Array(rowCount - column);
+    vector[0] = r[column][column] - alpha;
+    for (let row = column + 1; row < rowCount; row++) {
+      vector[row - column] = r[row][column];
+    }
+    const vectorNormSq = vector.reduce((sum, value) => sum + value * value, 0);
+    if (!(vectorNormSq > 1e-20)) continue;
+    const factor = 2 / vectorNormSq;
+
+    for (let targetColumn = column; targetColumn < columnCount; targetColumn++) {
+      let dot = 0;
+      for (let row = column; row < rowCount; row++) {
+        dot += vector[row - column] * r[row][targetColumn];
+      }
+      const scale = factor * dot;
+      for (let row = column; row < rowCount; row++) {
+        r[row][targetColumn] -= scale * vector[row - column];
+      }
+    }
+    let valueDot = 0;
+    for (let row = column; row < rowCount; row++) {
+      valueDot += vector[row - column] * qty[row];
+    }
+    const valueScale = factor * valueDot;
+    for (let row = column; row < rowCount; row++) {
+      qty[row] -= valueScale * vector[row - column];
+    }
+    r[column][column] = alpha;
+  }
+
+  const solution = new Array(columnCount).fill(0);
+  for (let row = columnCount - 1; row >= 0; row--) {
+    let sum = qty[row];
+    for (let column = row + 1; column < columnCount; column++) {
+      sum -= r[row][column] * solution[column];
+    }
+    if (!(Math.abs(r[row][row]) > 1e-12)) {
+      throw new Error("Sine fit: rank-deficient system");
+    }
+    solution[row] = sum / r[row][row];
+  }
+  return solution;
+}
+
 // Partial-pivot Gaussian elimination on a 4×4 system Mβ = b.
 // M is mutated in place.
 function solve4x4(M: number[][], b: number[]): number[] {
@@ -178,58 +363,65 @@ function solveAtFrequency(
   frequency: number
 ): { C: number; D: number; a: number; b: number; sse: number; sst: number } {
   const n = ts.length;
-  let s1 = 0, st = 0, ss = 0, sc = 0;       // Σ 1, t, sin, cos
-  let stt = 0, sts = 0, stc = 0;             // Σ t·t, t·sin, t·cos
-  let sss = 0, ssc = 0, scc = 0;             // Σ sin·sin, sin·cos, cos·cos
-  let sy = 0, sty = 0, ssy = 0, scy = 0;     // Σ y, t·y, sin·y, cos·y
-
   const omega = 2 * Math.PI * frequency;
-
-  for (let i = 0; i < n; i++) {
-    const t = ts[i];
-    const y = ys[i];
-    const sn = Math.sin(omega * t);
-    const cs = Math.cos(omega * t);
-    s1 += 1;
-    st += t;
-    ss += sn;
-    sc += cs;
-    stt += t * t;
-    sts += t * sn;
-    stc += t * cs;
-    sss += sn * sn;
-    ssc += sn * cs;
-    scc += cs * cs;
-    sy += y;
-    sty += t * y;
-    ssy += sn * y;
-    scy += cs * y;
-  }
-
-  const M: number[][] = [
-    [s1, st, ss, sc],
-    [st, stt, sts, stc],
-    [ss, sts, sss, ssc],
-    [sc, stc, ssc, scc],
-  ];
-  const rhs = [sy, sty, ssy, scy];
-
-  const [C, D, a, b] = solve4x4(M, rhs);
+  const design = ts.map((t) => [
+    1,
+    t,
+    Math.sin(omega * t),
+    Math.cos(omega * t),
+  ]);
+  const [C, D, a, b] = solveLeastSquaresQR(design, ys);
+  const [trendC, trendD] = solveLeastSquaresQR(
+    ts.map((t) => [1, t]),
+    ys
+  );
 
   // Residuals
   let sse = 0;
-  const yMean = sy / n;
-  let sst = 0;
+  let trendSse = 0;
   for (let i = 0; i < n; i++) {
     const t = ts[i];
     const yhat = C + D * t + a * Math.sin(omega * t) + b * Math.cos(omega * t);
     const r = ys[i] - yhat;
     sse += r * r;
-    const dy = ys[i] - yMean;
-    sst += dy * dy;
+    const trendResidual = ys[i] - (trendC + trendD * t);
+    trendSse += trendResidual * trendResidual;
   }
 
-  return { C, D, a, b, sse, sst };
+  return { C, D, a, b, sse, sst: trendSse };
+}
+
+function refinePeriod(
+  ts: number[],
+  ys: number[],
+  minPeriod: number,
+  maxPeriod: number
+): { period: number; solution: ReturnType<typeof solveAtFrequency> } {
+  let lo = minPeriod;
+  let hi = maxPeriod;
+  const ratio = (Math.sqrt(5) - 1) / 2;
+  let left = hi - ratio * (hi - lo);
+  let right = lo + ratio * (hi - lo);
+  let leftSolution = solveAtFrequency(ts, ys, 1 / left);
+  let rightSolution = solveAtFrequency(ts, ys, 1 / right);
+  for (let iteration = 0; iteration < 28; iteration++) {
+    if (leftSolution.sse <= rightSolution.sse) {
+      hi = right;
+      right = left;
+      rightSolution = leftSolution;
+      left = hi - ratio * (hi - lo);
+      leftSolution = solveAtFrequency(ts, ys, 1 / left);
+    } else {
+      lo = left;
+      left = right;
+      leftSolution = rightSolution;
+      right = lo + ratio * (hi - lo);
+      rightSolution = solveAtFrequency(ts, ys, 1 / right);
+    }
+  }
+  return leftSolution.sse <= rightSolution.sse
+    ? { period: left, solution: leftSolution }
+    : { period: right, solution: rightSolution };
 }
 
 function fromSolution(
@@ -246,7 +438,8 @@ function fromSolution(
   const period = frequency > 0 ? 1 / frequency : 0;
   const phase = Math.atan2(b, a);
   const fitError = sse / Math.max(n, 1);
-  const r2 = sst > 0 ? 1 - sse / sst : 0;
+  const numericalFloor = 1e-12 * Math.max(1, n * C * C);
+  const r2 = sst > numericalFloor ? 1 - sse / sst : 0;
   const confidence = Math.max(0, Math.min(1, r2));
   return {
     amplitude,
@@ -270,7 +463,7 @@ export function fitSine(
   }
 
   const minPeriodSec = opts?.minPeriodSec ?? 1.5;
-  const maxPeriodSec = opts?.maxPeriodSec ?? 20;
+  const maxPeriodSec = opts?.maxPeriodSec ?? 10;
   const coarseStepSec = opts?.coarseStepSec ?? 0.1;
   if (!(minPeriodSec > 0) || !(maxPeriodSec > minPeriodSec)) {
     throw new Error("Invalid period search range");
@@ -394,7 +587,7 @@ export function estimateDominantPeriods(
   }
 
   const minPeriodSec = opts?.minPeriodSec ?? 3;
-  const maxPeriodSec = opts?.maxPeriodSec ?? 20;
+  const maxPeriodSec = opts?.maxPeriodSec ?? 10;
   const coarseStepSec = opts?.coarseStepSec ?? 0.1;
   const maxComponents = opts?.maxComponents ?? 3;
   const minAbsoluteSeparationSec = opts?.minAbsoluteSeparationSec ?? 0.75;
@@ -413,8 +606,16 @@ export function estimateDominantPeriods(
 
   const ts = sampleTimes(samples, fps);
   const ys = samples.map((s) => s.y);
-  const sampleDurationSec =
-    (samples[samples.length - 1].frameIndex - samples[0].frameIndex + 1) / fps;
+  const temporal = assessTemporalCoverage(samples, fps);
+  const sampleDurationSec = temporal.durationSec;
+  const cycleEvidenceDurationSec =
+    cycleWindowSec !== undefined && cycleWindowSec > 0
+      ? Math.min(sampleDurationSec, cycleWindowSec)
+      : sampleDurationSec;
+  const cycleLimitedMaxPeriod =
+    minCycleCount > 0
+      ? Math.min(maxPeriodSec, cycleEvidenceDurationSec / minCycleCount)
+      : maxPeriodSec;
   const steps = Math.max(
     1,
     Math.ceil((maxPeriodSec - minPeriodSec) / coarseStepSec)
@@ -460,7 +661,12 @@ export function estimateDominantPeriods(
         confidence,
         cycleCount,
         cycleConfidence,
-        score: power * confidence * cycleConfidence,
+        // cycleConfidence is already part of confidence. Applying it again
+        // disproportionately suppresses legitimate long-period candidates.
+        score: power * confidence * temporal.coverage,
+        periodUncertaintySec: coarseStepSec,
+        splitPeriodDifferenceSec: 0,
+        temporalCoverage: temporal.coverage,
       });
     } catch {
       // singular at this f — skip
@@ -474,10 +680,95 @@ export function estimateDominantPeriods(
   const peaks = candidates.filter((candidate, idx) => {
     const prev = idx > 0 ? candidates[idx - 1].score : -Infinity;
     const next =
-      idx + 1 < candidates.length ? candidates[idx + 1].score : -Infinity;
+      idx + 1 < candidates.length
+        ? candidates[idx + 1].score
+        : candidate.period >= maxPeriodSec - coarseStepSec / 2
+          ? -Infinity
+          : Infinity;
     return candidate.score >= prev && candidate.score > next;
   });
-  const ranked = (peaks.length > 0 ? peaks : candidates)
+  const refinedCandidates = (peaks.length > 0 ? peaks : candidates).map(
+    (candidate) => {
+      const refined = refinePeriod(
+        ts,
+        ys,
+        Math.max(minPeriodSec, candidate.period - coarseStepSec),
+        Math.min(cycleLimitedMaxPeriod, candidate.period + coarseStepSec)
+      );
+      const fit = fromSolution(
+        refined.solution.C,
+        refined.solution.D,
+        refined.solution.a,
+        refined.solution.b,
+        refined.solution.sse,
+        refined.solution.sst,
+        ts.length,
+        1 / refined.period
+      );
+
+      const midpoint = (ts[0] + ts[ts.length - 1]) / 2;
+      const firstIndices = ts
+        .map((time, idx) => ({ time, idx }))
+        .filter((item) => item.time <= midpoint)
+        .map((item) => item.idx);
+      const secondIndices = ts
+        .map((time, idx) => ({ time, idx }))
+        .filter((item) => item.time > midpoint)
+        .map((item) => item.idx);
+      let splitDifference = 0;
+      if (firstIndices.length >= 6 && secondIndices.length >= 6) {
+        try {
+          const halfSpan = Math.max(0.35, coarseStepSec * 4);
+          const first = refinePeriod(
+            firstIndices.map((idx) => ts[idx]),
+            firstIndices.map((idx) => ys[idx]),
+            Math.max(minPeriodSec, refined.period - halfSpan),
+            Math.min(maxPeriodSec, refined.period + halfSpan)
+          );
+          const second = refinePeriod(
+            secondIndices.map((idx) => ts[idx]),
+            secondIndices.map((idx) => ys[idx]),
+            Math.max(minPeriodSec, refined.period - halfSpan),
+            Math.min(maxPeriodSec, refined.period + halfSpan)
+          );
+          splitDifference = Math.abs(first.period - second.period);
+        } catch {
+          splitDifference = coarseStepSec * 2;
+        }
+      }
+      const splitStability = clamp(
+        1 - splitDifference / Math.max(0.5, refined.period * 0.2),
+        0.35,
+        1
+      );
+      const refinedCycleCount = cycleEvidenceDurationSec / refined.period;
+      const refinedCycleConfidence = clamp(
+        (refinedCycleCount - 1.5) / Math.max(0.001, fullConfidenceCycles - 1.5),
+        0,
+        1
+      );
+      const confidence =
+        fit.confidence * refinedCycleConfidence * temporal.coverage * splitStability;
+      return {
+        ...candidate,
+        period: refined.period,
+        frequency: 1 / refined.period,
+        amplitude: fit.amplitude,
+        power: fit.amplitude * fit.amplitude,
+        confidence,
+        cycleCount: refinedCycleCount,
+        cycleConfidence: refinedCycleConfidence,
+        score: fit.amplitude * fit.amplitude * confidence,
+        periodUncertaintySec: Math.max(
+          coarseStepSec / 2,
+          splitDifference / 2
+        ),
+        splitPeriodDifferenceSec: splitDifference,
+        temporalCoverage: temporal.coverage,
+      };
+    }
+  );
+  const ranked = refinedCandidates
     .slice()
     .sort((a, b) => b.score - a.score);
 
@@ -560,31 +851,22 @@ export function fitMultiSineAtFrequencies(
 
   const ts = sampleTimes(samples, fps);
   const ys = samples.map((s) => s.y);
-  const M: number[][] = Array.from({ length: paramCount }, () =>
-    new Array(paramCount).fill(0)
-  );
-  const rhs = new Array(paramCount).fill(0);
-
-  for (let i = 0; i < ts.length; i++) {
-    const t = ts[i];
+  const design = ts.map((t) => {
     const row = [1, t];
     for (const frequency of frequencies) {
       const omega = 2 * Math.PI * frequency;
       row.push(Math.sin(omega * t), Math.cos(omega * t));
     }
+    return row;
+  });
 
-    for (let r = 0; r < paramCount; r++) {
-      rhs[r] += row[r] * ys[i];
-      for (let c = 0; c < paramCount; c++) {
-        M[r][c] += row[r] * row[c];
-      }
-    }
-  }
-
-  const beta = solveLinearSystem(M, rhs);
-  const yMean = ys.reduce((sum, y) => sum + y, 0) / ys.length;
+  const beta = solveLeastSquaresQR(design, ys);
+  const [trendC, trendD] = solveLeastSquaresQR(
+    ts.map((t) => [1, t]),
+    ys
+  );
   let sse = 0;
-  let sst = 0;
+  let trendSse = 0;
 
   for (let i = 0; i < ts.length; i++) {
     const t = ts[i];
@@ -597,8 +879,8 @@ export function fitMultiSineAtFrequencies(
     }
     const residual = ys[i] - yhat;
     sse += residual * residual;
-    const dy = ys[i] - yMean;
-    sst += dy * dy;
+    const trendResidual = ys[i] - (trendC + trendD * t);
+    trendSse += trendResidual * trendResidual;
   }
 
   const components = frequencies.map((frequency, idx) => {
@@ -612,7 +894,7 @@ export function fitMultiSineAtFrequencies(
     };
   });
 
-  const r2 = sst > 0 ? 1 - sse / sst : 0;
+  const r2 = trendSse > 0 ? 1 - sse / trendSse : 0;
   return {
     components,
     offset: beta[0],

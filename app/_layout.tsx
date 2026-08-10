@@ -39,7 +39,7 @@ function RootLayoutContent() {
         <Stack.Screen
           name="ball-seed"
           options={{
-            title: 'Mark ball',
+            title: t('ballSeed.nav_title'),
             headerBackTitle: t('tabs.record'),
           }}
         />

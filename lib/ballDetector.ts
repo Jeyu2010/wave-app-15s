@@ -4,6 +4,12 @@ export type ColorProfile = {
     valRange: [number, number];
     huePeak: number;
     sensitivity?: 'low' | 'med' | 'high';
+    foregroundChromaticMean?: [number, number, number];
+    foregroundChromaticStd?: [number, number, number];
+    backgroundChromaticMean?: [number, number, number];
+    backgroundChromaticStd?: [number, number, number];
+    backgroundHueHist?: number[];
+    sampleRadiusPx?: number;
   };
   
   export type Detection = {
@@ -11,6 +17,10 @@ export type ColorProfile = {
     y: number;
     pixelDiameter: number;
     confidence: number;
+    localizationUncertaintyPx?: number;
+    radiusUncertaintyPx?: number;
+    circularity?: number;
+    circleResidualPx?: number;
   };
   
   export type FrameResult = {

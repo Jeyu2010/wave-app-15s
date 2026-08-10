@@ -1,31 +1,33 @@
-import { View, Text, ScrollView, StyleSheet, Pressable } from "react-native";
-import type { ReactNode } from "react";
+import {
+  ActivityIndicator,
+  View,
+  Text,
+  ScrollView,
+  StyleSheet,
+  Pressable,
+} from "react-native";
+import { useEffect, useState, type ReactNode } from "react";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useTranslation } from "react-i18next";
 import Svg, { Circle, Polyline, Rect } from "react-native-svg";
 import { fmtInt, fmtNum } from "../src/i18n/format";
 import { computeDepth } from "../lib/depthSolver";
+import {
+  getMeasurementResult,
+  loadMeasurementResult as loadPersistedMeasurementResult,
+  MeasurementPointPayload,
+  StoredMeasurementResult,
+  validateMeasurementResult,
+} from "../lib/measurementResultStore";
 
-type PointComponent = {
-  period: number;
-  amplitude: number;
-  refAmplitude?: number;
-  weight?: number;
-  confidence?: number;
-};
-
-type MeasurementPoint = {
-  distance: number;
-  amplitude: number;
-  period?: number;
-  periodConf?: number;
-  components?: PointComponent[];
-};
+type MeasurementPoint = MeasurementPointPayload;
 
 type MeasurementDebug = {
   recordingDurationSec?: number;
   analyzedDurationSec?: number;
   frameRate?: number;
+  sourceFrameRate?: number;
+  frameTimestampSource?: "native" | "synthetic";
   segmentDurationSec?: number;
   segmentCount?: number;
   extractedFrames?: number;
@@ -37,9 +39,27 @@ type MeasurementDebug = {
   trackingCoverage?: number;
   averageTrackingConfidence?: number;
   physicalBallDiameter?: number;
+  seedDiameterPx?: number;
   focalPx?: number;
+  focalYPx?: number;
+  principalPointX?: number;
+  principalPointY?: number;
   focalSource?: string;
-  focalSourceCode?: "device" | "iphone-fallback" | "default";
+  focalSourceCode?:
+    | "intrinsics"
+    | "capture"
+    | "device"
+    | "iphone-fallback"
+    | "default";
+  intrinsicSampleCount?: number;
+  distortionCorrected?: boolean;
+  sensorTimingSource?: "capture-host-clock";
+  captureLens?: string;
+  captureLensType?: string;
+  captureFrameRate?: number;
+  focusLocked?: boolean;
+  exposureLocked?: boolean;
+  whiteBalanceLocked?: boolean;
   referenceDiameterPx?: number;
   referencePitchDeg?: number;
   referenceRollDeg?: number;
@@ -47,16 +67,22 @@ type MeasurementDebug = {
   lowConfidenceRejected?: number;
   sensorSamples?: number;
   recordingZoomPercent?: number;
+  recordingZoomFactor?: number;
   ballPeriod?: {
     period: number;
     confidence: number;
     cycleCount: number;
+    periodUncertaintySec?: number;
+    temporalCoverage?: number;
     candidates?: {
       period: number;
       confidence: number;
       cycleCount: number;
     }[];
   };
+  calculationPeriod?: number;
+  usedAveragePeriod?: boolean;
+  periodSelectionMethod?: "ball" | "water" | "shared";
   waterStrip?: {
     angleDeg: number;
     period: number;
@@ -64,10 +90,21 @@ type MeasurementDebug = {
     cycleCount?: number;
     samples: number;
     usableFraction?: number;
+    regionId?: string;
+    supportingRegions?: number;
+    periodUncertaintySec?: number;
+    registrationX?: number;
+    registrationY?: number;
+    registrationConfidence?: number;
+    tetherMaskedFraction?: number;
+    staticMaskedFraction?: number;
   } | null;
   periodDifferenceRatio?: number;
   periodAgreementLimit?: number;
   referenceAmplitude?: number;
+  referenceCleanDurationSec?: number;
+  referenceTemporalCoverage?: number;
+  geometryModel?: string;
   kh?: number;
   imageWidth?: number;
   imageHeight?: number;
@@ -81,7 +118,7 @@ type MeasurementDebug = {
 };
 
 const TRACK_PLOT_WIDTH = 320;
-const TRACK_PLOT_HEIGHT = 128;
+const TRACK_PLOT_HEIGHT = 112;
 
 function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
@@ -177,6 +214,10 @@ function MeasurementDiagnostics({
 
   const calibrationSource = (() => {
     switch (debug.focalSourceCode) {
+      case "intrinsics":
+        return t("results.diag_calibration_intrinsics");
+      case "capture":
+        return t("results.diag_calibration_capture");
       case "device":
         return t("results.diag_calibration_device");
       case "iphone-fallback":
@@ -196,10 +237,12 @@ function MeasurementDiagnostics({
     isFiniteNumber(debug.recordingDurationSec) ||
     isFiniteNumber(debug.analyzedDurationSec) ||
     isFiniteNumber(debug.frameRate) ||
+    isFiniteNumber(debug.sourceFrameRate) ||
     isFiniteNumber(debug.segmentCount) ||
     frameParts.length > 0;
   const hasBallTracking =
     isFiniteNumber(debug.physicalBallDiameter) ||
+    isFiniteNumber(debug.seedDiameterPx) ||
     isFiniteNumber(debug.referenceDiameterPx) ||
     isFiniteNumber(debug.trackingCoverage) ||
     isFiniteNumber(debug.averageTrackingConfidence);
@@ -207,20 +250,52 @@ function MeasurementDiagnostics({
     isFiniteNumber(selectedPeriod) ||
     isFiniteNumber(selectedConfidence) ||
     isFiniteNumber(debug.ballPeriod?.cycleCount) ||
+    isFiniteNumber(debug.calculationPeriod) ||
     candidateText.length > 0;
   const hasWaterStrip =
     debug.waterStrip !== null && debug.waterStrip !== undefined;
   const hasCamera =
     (isFiniteNumber(debug.imageWidth) && isFiniteNumber(debug.imageHeight)) ||
+    isFiniteNumber(debug.recordingZoomFactor) ||
     isFiniteNumber(debug.recordingZoomPercent) ||
     isFiniteNumber(debug.focalPx) ||
     Boolean(calibrationSource) ||
+    Boolean(debug.captureLens) ||
+    isFiniteNumber(debug.intrinsicSampleCount) ||
+    typeof debug.distortionCorrected === "boolean" ||
+    Boolean(debug.sensorTimingSource) ||
+    typeof debug.focusLocked === "boolean" ||
     hasOrientation ||
     isFiniteNumber(debug.sensorSamples);
   const hasPhysics =
     isFiniteNumber(debug.referenceAmplitude) ||
+    isFiniteNumber(debug.referenceCleanDurationSec) ||
     isFiniteNumber(debug.segmentDurationSec) ||
     isFiniteNumber(debug.kh);
+  const timestampSource = debug.frameTimestampSource
+    ? t(`results.diag_timestamp_${debug.frameTimestampSource}`)
+    : undefined;
+  const periodSelection = debug.periodSelectionMethod
+    ? t(`results.period_method_${debug.periodSelectionMethod}`)
+    : undefined;
+  const waterRegion = (() => {
+    switch (debug.waterStrip?.regionId) {
+      case "left":
+        return t("results.diag_strip_region_left");
+      case "right":
+        return t("results.diag_strip_region_right");
+      case "upper":
+        return t("results.diag_strip_region_upper");
+      case "lower":
+        return t("results.diag_strip_region_lower");
+      default:
+        return debug.waterStrip?.regionId;
+    }
+  })();
+  const sensorTiming =
+    debug.sensorTimingSource === "capture-host-clock"
+      ? t("results.diag_sensor_timing_capture")
+      : undefined;
 
   return (
     <View style={styles.debugCard}>
@@ -253,6 +328,18 @@ function MeasurementDiagnostics({
             }
           />
           <DiagnosticRow
+            label={t("results.diag_source_frame_rate")}
+            value={
+              isFiniteNumber(debug.sourceFrameRate)
+                ? `${fmtNum(debug.sourceFrameRate, 1)} fps`
+                : undefined
+            }
+          />
+          <DiagnosticRow
+            label={t("results.diag_timestamp_source")}
+            value={timestampSource}
+          />
+          <DiagnosticRow
             label={t("results.diag_segments")}
             value={
               isFiniteNumber(debug.segmentCount)
@@ -260,7 +347,7 @@ function MeasurementDiagnostics({
                     count: fmtInt(debug.segmentCount),
                     seconds: isFiniteNumber(debug.segmentDurationSec)
                       ? fmtNum(debug.segmentDurationSec, 0)
-                      : "20",
+                      : "30",
                   })
                 : undefined
             }
@@ -287,6 +374,14 @@ function MeasurementDiagnostics({
             value={
               isFiniteNumber(debug.referenceDiameterPx)
                 ? `${fmtNum(debug.referenceDiameterPx, 1)} px`
+                : undefined
+            }
+          />
+          <DiagnosticRow
+            label={t("results.diag_seed_diameter")}
+            value={
+              isFiniteNumber(debug.seedDiameterPx)
+                ? `${fmtNum(debug.seedDiameterPx, 1)} px`
                 : undefined
             }
           />
@@ -328,12 +423,32 @@ function MeasurementDiagnostics({
             }
           />
           <DiagnosticRow
+            label={t("results.diag_calculation_period")}
+            value={
+              isFiniteNumber(debug.calculationPeriod)
+                ? `${fmtNum(debug.calculationPeriod, 2)} s`
+                : undefined
+            }
+          />
+          <DiagnosticRow
             label={t("results.diag_complete_cycles")}
             value={
               isFiniteNumber(debug.ballPeriod?.cycleCount)
                 ? fmtInt(debug.ballPeriod.cycleCount)
                 : undefined
             }
+          />
+          <DiagnosticRow
+            label={t("results.diag_period_uncertainty")}
+            value={
+              isFiniteNumber(debug.ballPeriod?.periodUncertaintySec)
+                ? `±${fmtNum(debug.ballPeriod.periodUncertaintySec, 2)} s`
+                : undefined
+            }
+          />
+          <DiagnosticRow
+            label={t("results.diag_period_selection")}
+            value={periodSelection}
           />
           <DiagnosticRow
             label={t("results.diag_alternatives")}
@@ -347,6 +462,18 @@ function MeasurementDiagnostics({
           <DiagnosticRow
             label={t("results.diag_strip_angle")}
             value={`${fmtNum(debug.waterStrip.angleDeg, 0)}°`}
+          />
+          <DiagnosticRow
+            label={t("results.diag_strip_region")}
+            value={waterRegion}
+          />
+          <DiagnosticRow
+            label={t("results.diag_supporting_regions")}
+            value={
+              isFiniteNumber(debug.waterStrip.supportingRegions)
+                ? fmtInt(debug.waterStrip.supportingRegions)
+                : undefined
+            }
           />
           <DiagnosticRow
             label={t("results.diag_strip_period")}
@@ -381,6 +508,45 @@ function MeasurementDiagnostics({
             }
           />
           <DiagnosticRow
+            label={t("results.diag_strip_registration")}
+            value={
+              isFiniteNumber(debug.waterStrip.registrationX) &&
+              isFiniteNumber(debug.waterStrip.registrationY) &&
+              isFiniteNumber(debug.waterStrip.registrationConfidence)
+                ? t("results.diag_strip_registration_value", {
+                    x: fmtNum(debug.waterStrip.registrationX, 1),
+                    y: fmtNum(debug.waterStrip.registrationY, 1),
+                    confidence: fmtNum(
+                      debug.waterStrip.registrationConfidence * 100,
+                      0
+                    ),
+                  })
+                : undefined
+            }
+          />
+          <DiagnosticRow
+            label={t("results.diag_tether_masked")}
+            value={
+              isFiniteNumber(debug.waterStrip.tetherMaskedFraction)
+                ? `${fmtNum(
+                    debug.waterStrip.tetherMaskedFraction * 100,
+                    1
+                  )}%`
+                : undefined
+            }
+          />
+          <DiagnosticRow
+            label={t("results.diag_static_masked")}
+            value={
+              isFiniteNumber(debug.waterStrip.staticMaskedFraction)
+                ? `${fmtNum(
+                    debug.waterStrip.staticMaskedFraction * 100,
+                    1
+                  )}%`
+                : undefined
+            }
+          />
+          <DiagnosticRow
             label={t("results.diag_period_difference")}
             value={
               isFiniteNumber(debug.periodDifferenceRatio)
@@ -411,9 +577,43 @@ function MeasurementDiagnostics({
             }
           />
           <DiagnosticRow
+            label={t("results.diag_capture_lens")}
+            value={debug.captureLens}
+          />
+          <DiagnosticRow
+            label={t("results.diag_capture_frame_rate")}
+            value={
+              isFiniteNumber(debug.captureFrameRate)
+                ? `${fmtNum(debug.captureFrameRate, 1)} fps`
+                : undefined
+            }
+          />
+          <DiagnosticRow
+            label={t("results.diag_capture_locks")}
+            value={
+              typeof debug.focusLocked === "boolean" ||
+              typeof debug.exposureLocked === "boolean" ||
+              typeof debug.whiteBalanceLocked === "boolean"
+                ? t("results.diag_capture_locks_value", {
+                    focus: debug.focusLocked
+                      ? t("results.diag_yes")
+                      : t("results.diag_no"),
+                    exposure: debug.exposureLocked
+                      ? t("results.diag_yes")
+                      : t("results.diag_no"),
+                    whiteBalance: debug.whiteBalanceLocked
+                      ? t("results.diag_yes")
+                      : t("results.diag_no"),
+                  })
+                : undefined
+            }
+          />
+          <DiagnosticRow
             label={t("results.diag_zoom")}
             value={
-              isFiniteNumber(debug.recordingZoomPercent)
+              isFiniteNumber(debug.recordingZoomFactor)
+                ? `${fmtNum(debug.recordingZoomFactor, 2)}×`
+                : isFiniteNumber(debug.recordingZoomPercent)
                 ? `${fmtNum(debug.recordingZoomPercent, 0)}%`
                 : undefined
             }
@@ -422,13 +622,41 @@ function MeasurementDiagnostics({
             label={t("results.diag_focal_length")}
             value={
               isFiniteNumber(debug.focalPx)
-                ? `${fmtNum(debug.focalPx, 0)} px`
+                ? isFiniteNumber(debug.focalYPx) &&
+                  Math.abs(debug.focalYPx - debug.focalPx) >= 0.5
+                  ? `${fmtNum(debug.focalPx, 0)} × ${fmtNum(
+                      debug.focalYPx,
+                      0
+                    )} px`
+                  : `${fmtNum(debug.focalPx, 0)} px`
                 : undefined
             }
           />
           <DiagnosticRow
             label={t("results.diag_calibration")}
             value={calibrationSource}
+          />
+          <DiagnosticRow
+            label={t("results.diag_intrinsic_samples")}
+            value={
+              isFiniteNumber(debug.intrinsicSampleCount)
+                ? fmtInt(debug.intrinsicSampleCount)
+                : undefined
+            }
+          />
+          <DiagnosticRow
+            label={t("results.diag_distortion_correction")}
+            value={
+              typeof debug.distortionCorrected === "boolean"
+                ? debug.distortionCorrected
+                  ? t("results.diag_enabled")
+                  : t("results.diag_disabled")
+                : undefined
+            }
+          />
+          <DiagnosticRow
+            label={t("results.diag_sensor_timing")}
+            value={sensorTiming}
           />
           <DiagnosticRow
             label={t("results.diag_pitch")}
@@ -472,6 +700,30 @@ function MeasurementDiagnostics({
             value={
               isFiniteNumber(debug.segmentDurationSec)
                 ? `${fmtNum(debug.segmentDurationSec, 0)} s`
+                : undefined
+            }
+          />
+          <DiagnosticRow
+            label={t("results.diag_reference_clean_duration")}
+            value={
+              isFiniteNumber(debug.referenceCleanDurationSec)
+                ? `${fmtNum(debug.referenceCleanDurationSec, 1)} s`
+                : undefined
+            }
+          />
+          <DiagnosticRow
+            label={t("results.diag_reference_coverage")}
+            value={
+              isFiniteNumber(debug.referenceTemporalCoverage)
+                ? `${fmtNum(debug.referenceTemporalCoverage * 100, 0)}%`
+                : undefined
+            }
+          />
+          <DiagnosticRow
+            label={t("results.diag_geometry_model")}
+            value={
+              debug.geometryModel
+                ? t("results.diag_geometry_sphere")
                 : undefined
             }
           />
@@ -552,26 +804,93 @@ function weightedMedian(
   return sorted[sorted.length - 1]?.value ?? NaN;
 }
 
+function firstParam(value: string | string[] | undefined): string | undefined {
+  return Array.isArray(value) ? value[0] : value;
+}
+
+function loadLegacyMeasurementResult(
+  params: Record<string, string | string[] | undefined>
+): StoredMeasurementResult | null {
+  // Compatibility with manual results and links produced by older builds.
+  try {
+    const pointsRaw = firstParam(params.points);
+    const debugRaw = firstParam(params.debug);
+    const confidenceRaw = firstParam(params.Tconf);
+    return validateMeasurementResult({
+      T: Number(firstParam(params.T)),
+      As: Number(firstParam(params.As)),
+      ...(confidenceRaw !== undefined ? { Tconf: Number(confidenceRaw) } : {}),
+      points: pointsRaw ? JSON.parse(pointsRaw) : null,
+      debug: debugRaw ? JSON.parse(debugRaw) : null,
+    });
+  } catch {
+    return null;
+  }
+}
+
 export default function ResultsScreen() {
   const router = useRouter();
   const params = useLocalSearchParams();
   const { t } = useTranslation();
+  const resultId = firstParam(params.resultId);
+  const cachedMeasurement = resultId
+    ? getMeasurementResult(resultId)
+    : null;
+  const legacyMeasurement = resultId
+    ? null
+    : loadLegacyMeasurementResult(params);
+  const [persistedMeasurement, setPersistedMeasurement] = useState<{
+    id: string | null;
+    value: StoredMeasurementResult | null;
+  } | null>(null);
 
-  const T = parseFloat(params.T as string);
-  const As = parseFloat(params.As as string);
-  const TconfRaw = params.Tconf as string | undefined;
-  const Tconf =
-    TconfRaw !== undefined ? parseFloat(TconfRaw) : NaN;
-  const points: MeasurementPoint[] = JSON.parse(params.points as string);
-  let debug: MeasurementDebug | null = null;
-  try {
-    debug =
-      typeof params.debug === "string"
-        ? JSON.parse(params.debug)
-        : null;
-  } catch {
-    debug = null;
+  useEffect(() => {
+    if (!resultId || cachedMeasurement) return;
+    let active = true;
+    loadPersistedMeasurementResult(resultId).then((value) => {
+      if (active) setPersistedMeasurement({ id: resultId, value });
+    });
+    return () => {
+      active = false;
+    };
+  }, [cachedMeasurement, resultId]);
+
+  const persistedForCurrentId =
+    persistedMeasurement && persistedMeasurement.id === resultId
+      ? persistedMeasurement.value
+      : undefined;
+  const measurement =
+    cachedMeasurement ?? persistedForCurrentId ?? legacyMeasurement;
+  const isLoading =
+    Boolean(resultId) &&
+    !cachedMeasurement &&
+    persistedForCurrentId === undefined;
+
+  if (isLoading) {
+    return (
+      <View style={styles.invalidContainer}>
+        <ActivityIndicator size="large" color="#1D9E75" />
+      </View>
+    );
   }
+
+  if (!measurement) {
+    return (
+      <View style={styles.invalidContainer}>
+        <Text style={styles.invalidTitle}>{t("results.invalid_title")}</Text>
+        <Text style={styles.invalidBody}>{t("results.invalid_body")}</Text>
+        <Pressable onPress={() => router.back()} style={styles.newBtn}>
+          <Text style={styles.newTxt}>{t("results.back")}</Text>
+        </Pressable>
+      </View>
+    );
+  }
+
+  const T = measurement.T;
+  const As = measurement.As;
+  const Tconf = measurement.Tconf ?? NaN;
+  const points: MeasurementPoint[] = measurement.points;
+  const debug = (measurement.debug ?? null) as MeasurementDebug | null;
 
   const confBadge = !isNaN(Tconf)
     ? Tconf >= 0.7
@@ -685,6 +1004,55 @@ export default function ResultsScreen() {
           </View>
         )}
       </View>
+
+      {debug?.usedAveragePeriod === true &&
+        isFiniteNumber(debug.ballPeriod?.period) &&
+        debug.waterStrip &&
+        isFiniteNumber(debug.waterStrip.period) &&
+        isFiniteNumber(debug.calculationPeriod) && (
+          <View style={styles.periodAverageCard}>
+            <Text style={styles.periodAverageTitle}>
+              {t("results.period_average_title")}
+            </Text>
+            <Text style={styles.periodAverageText}>
+              {t("results.period_average_body", {
+                ball: fmtNum(debug.ballPeriod.period, 2),
+                water: fmtNum(debug.waterStrip.period, 2),
+                difference: isFiniteNumber(debug.periodDifferenceRatio)
+                  ? fmtNum(debug.periodDifferenceRatio * 100, 1)
+                  : "",
+                average: fmtNum(debug.calculationPeriod, 2),
+              })}
+            </Text>
+          </View>
+        )}
+
+      {debug?.usedAveragePeriod !== true &&
+        debug?.periodSelectionMethod &&
+        isFiniteNumber(debug.ballPeriod?.period) &&
+        debug.waterStrip &&
+        isFiniteNumber(debug.waterStrip.period) &&
+        isFiniteNumber(debug.calculationPeriod) &&
+        isFiniteNumber(debug.periodDifferenceRatio) &&
+        isFiniteNumber(debug.periodAgreementLimit) &&
+        debug.periodDifferenceRatio > debug.periodAgreementLimit && (
+          <View style={styles.periodAverageCard}>
+            <Text style={styles.periodAverageTitle}>
+              {t("results.period_joint_title")}
+            </Text>
+            <Text style={styles.periodAverageText}>
+              {t("results.period_joint_body", {
+                ball: fmtNum(debug.ballPeriod.period, 2),
+                water: fmtNum(debug.waterStrip.period, 2),
+                difference: fmtNum(debug.periodDifferenceRatio * 100, 1),
+                selected: fmtNum(debug.calculationPeriod, 2),
+                method: t(
+                  `results.period_method_${debug.periodSelectionMethod}`
+                ),
+              })}
+            </Text>
+          </View>
+        )}
 
       {debug && (
         <MeasurementDiagnostics
@@ -811,6 +1179,27 @@ export default function ResultsScreen() {
 }
 
 const styles = StyleSheet.create({
+  invalidContainer: {
+    flex: 1,
+    backgroundColor: "#0a0e17",
+    padding: 24,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  invalidTitle: {
+    color: "#e8f0fe",
+    fontSize: 22,
+    fontWeight: "700",
+    textAlign: "center",
+    marginBottom: 10,
+  },
+  invalidBody: {
+    color: "#8ca0bd",
+    fontSize: 14,
+    lineHeight: 20,
+    textAlign: "center",
+    marginBottom: 24,
+  },
   container: {
     flex: 1,
     backgroundColor: "#0a0e17",
@@ -851,6 +1240,25 @@ const styles = StyleSheet.create({
     color: "#fff",
     fontSize: 11,
     fontWeight: "700",
+  },
+  periodAverageCard: {
+    backgroundColor: "rgba(79,195,247,0.1)",
+    borderColor: "rgba(79,195,247,0.45)",
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: 12,
+    marginBottom: 18,
+  },
+  periodAverageTitle: {
+    color: "#81d4fa",
+    fontSize: 14,
+    fontWeight: "700",
+    marginBottom: 4,
+  },
+  periodAverageText: {
+    color: "#b7cfdf",
+    fontSize: 13,
+    lineHeight: 18,
   },
   warningCard: {
     backgroundColor: "rgba(239,159,39,0.12)",

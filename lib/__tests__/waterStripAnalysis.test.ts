@@ -1,8 +1,12 @@
 import {
   ballAndStripPeriodsAgree,
   BALL_STRIP_AGREEMENT_TOLERANCE,
+  combinePeriodConfidence,
   periodDifferenceRatio,
+  resolveCalculationPeriod,
+  selectJointCalculationPeriod,
   selectBestWaterStripFit,
+  waterFitsSupportingSelection,
   WaterStripPeriodFit,
 } from "../waterStripAnalysis";
 
@@ -83,5 +87,91 @@ describe("ball and strip agreement", () => {
     expect(
       ballAndStripPeriodsAgree(ballPeriod, boundaryStripPeriod + 0.0001)
     ).toBe(false);
+  });
+
+  test("keeps the ball period when the measurements agree", () => {
+    const resolution = resolveCalculationPeriod(4, 4.4);
+
+    expect(resolution.period).toBe(4);
+    expect(resolution.usedAverage).toBe(false);
+  });
+
+  test("does not invent a midpoint when measurements do not agree", () => {
+    const resolution = resolveCalculationPeriod(4, 6);
+
+    expect(resolution.period).toBe(4);
+    expect(resolution.usedAverage).toBe(false);
+    expect(resolution.differenceRatio).toBeCloseTo(0.4, 12);
+  });
+
+  test("joint selection chooses a measured peak supported by both spectra", () => {
+    const resolution = selectJointCalculationPeriod(
+      [
+        { period: 4.1, confidence: 0.55, powerShare: 0.35 },
+        { period: 7.9, confidence: 0.88, powerShare: 0.65 },
+      ],
+      [
+        { period: 8.05, confidence: 0.82 },
+        { period: 5.8, confidence: 0.3 },
+      ]
+    );
+
+    expect([4.1, 7.9, 8.05, 5.8]).toContain(resolution.period);
+    expect(resolution.period).toBeGreaterThan(7.5);
+    expect(resolution.usedAverage).toBe(false);
+  });
+
+  test("water regions must cross-validate when several regions are available", () => {
+    const best = selectBestWaterStripFit([
+      fit(-1, 5, { regionId: "left", confidence: 0.8 }),
+      fit(0, 5.1, { regionId: "right", confidence: 0.75 }),
+      fit(1, 8, { regionId: "upper", confidence: 0.95 }),
+    ]);
+
+    expect(best?.period).toBeCloseTo(5, 1);
+    expect(best?.supportingRegions).toBe(2);
+  });
+
+  test("an unstable region cannot cross-validate a stable fit", () => {
+    const best = selectBestWaterStripFit([
+      fit(-1, 5, { regionId: "left", confidence: 0.8 }),
+      fit(0, 5.1, {
+        regionId: "right",
+        confidence: 0.9,
+        splitPeriodDifferenceSec: 2,
+      }),
+      fit(1, 8, { regionId: "upper", confidence: 0.75 }),
+    ]);
+
+    expect(best).toBeNull();
+  });
+
+  test("joint evidence excludes unsupported water-period outliers", () => {
+    const fits = [
+      fit(-1, 5, { regionId: "left", confidence: 0.8 }),
+      fit(0, 5.1, { regionId: "right", confidence: 0.75 }),
+      fit(1, 8, { regionId: "upper", confidence: 0.98 }),
+    ];
+    const best = selectBestWaterStripFit(fits)!;
+    const supporting = waterFitsSupportingSelection(fits, best);
+
+    expect(supporting.map((item) => item.regionId).sort()).toEqual([
+      "left",
+      "right",
+    ]);
+    expect(supporting.some((item) => item.period === 8)).toBe(false);
+  });
+
+  test("combined confidence is capped by the weaker detector", () => {
+    expect(combinePeriodConfidence(0.9, 0.7, 0.1)).toBeCloseTo(0.7, 10);
+  });
+
+  test("combined confidence decreases beyond the agreement boundary", () => {
+    expect(combinePeriodConfidence(0.9, 0.8, 0.3)).toBeCloseTo(0.4, 10);
+  });
+
+  test("invalid input cannot produce a confidence badge", () => {
+    expect(combinePeriodConfidence(NaN, 0.8, 0.1)).toBe(0);
+    expect(combinePeriodConfidence(0.8, 0.8, NaN)).toBe(0);
   });
 });

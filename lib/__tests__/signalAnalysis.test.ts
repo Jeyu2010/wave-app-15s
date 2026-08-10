@@ -1,11 +1,13 @@
 import {
   bandPassSamples,
+  assessTemporalCoverage,
   estimateDiagnosticPeriodCandidates,
   estimateDominantPeriods,
   fitSine,
   fitMultiSineAtFrequencies,
   fitSineAtFrequency,
   lowPassSamples,
+  medianSmoothSamplesByTime,
   pixelToReal,
 } from "../signalAnalysis";
 
@@ -37,6 +39,21 @@ function makeSamples(
 }
 
 describe("fitSine", () => {
+  test("uses presentation timestamps instead of assuming frame-index timing", () => {
+    const samples = Array.from({ length: 300 }, (_, frameIndex) => {
+      const timeSec = frameIndex * 0.1 + 0.008 * Math.sin(frameIndex * 0.7);
+      return {
+        frameIndex,
+        timeSec,
+        y: 18 * Math.sin((2 * Math.PI * timeSec) / 5.2 + 0.4),
+      };
+    });
+    const fit = fitSine(samples, 20, {
+      minPeriodSec: 3,
+      maxPeriodSec: 10,
+    });
+    expect(fit.period).toBeCloseTo(5.2, 1);
+  });
   test("recovers pure sine: T=6s, A=30, fps=5, 75 frames", () => {
     const samples = makeSamples(75, 5, (t) =>
       30 * Math.sin((2 * Math.PI * t) / 6)
@@ -213,6 +230,49 @@ describe("lowPassSamples", () => {
     ];
     const filtered = lowPassSamples(samples, 10);
     expect(filtered.map((s) => s.frameIndex)).toEqual([10, 12, 15]);
+  });
+});
+
+describe("timestamp gap handling", () => {
+  test("median smoothing never bridges a detection gap", () => {
+    const samples = [
+      { frameIndex: 0, timeSec: 0, y: 1 },
+      { frameIndex: 1, timeSec: 0.1, y: 1 },
+      { frameIndex: 2, timeSec: 2, y: 100 },
+      { frameIndex: 3, timeSec: 2.1, y: 100 },
+    ];
+    const smoothed = medianSmoothSamplesByTime(samples, 20, 3, 0.75);
+    expect(smoothed.map((sample) => sample.y)).toEqual([1, 1, 100, 100]);
+  });
+
+  test("Gaussian filtering does not blend samples across a long gap", () => {
+    const samples = [
+      { frameIndex: 0, timeSec: 0, y: 0 },
+      { frameIndex: 1, timeSec: 0.1, y: 0 },
+      { frameIndex: 2, timeSec: 1, y: 100 },
+      { frameIndex: 3, timeSec: 1.1, y: 100 },
+    ];
+    const filtered = lowPassSamples(samples, 20, {
+      sigmaSec: 1,
+      radiusSec: 3,
+      maxGapSec: 0.75,
+    });
+    filtered.forEach((sample, index) => {
+      expect(sample.y).toBeCloseTo([0, 0, 100, 100][index], 12);
+    });
+  });
+
+  test("temporal coverage reports long gaps instead of counting only samples", () => {
+    const samples = [
+      { frameIndex: 0, timeSec: 0, y: 0 },
+      { frameIndex: 1, timeSec: 0.05, y: 0 },
+      { frameIndex: 2, timeSec: 4, y: 0 },
+      { frameIndex: 3, timeSec: 4.05, y: 0 },
+    ];
+    const coverage = assessTemporalCoverage(samples, 20);
+    expect(coverage.gapCount).toBe(1);
+    expect(coverage.maxGapSec).toBeGreaterThan(3.9);
+    expect(coverage.coverage).toBeLessThan(0.3);
   });
 });
 

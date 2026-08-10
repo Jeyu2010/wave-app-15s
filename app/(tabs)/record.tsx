@@ -8,43 +8,48 @@ import {
   ActivityIndicator,
   Linking,
 } from "react-native";
-import {
-  CameraView,
-  useCameraPermissions,
-} from "expo-camera";
+import { useCameraPermissions } from "expo-camera";
 import { useRouter, useLocalSearchParams } from "expo-router";
-import { DeviceMotion, DeviceMotionMeasurement } from "expo-sensors";
-import * as FileSystem from "expo-file-system/legacy";
+import { DeviceMotion } from "expo-sensors";
 import { useTranslation } from "react-i18next";
-
-type MotionSample = {
-  t: number; // ms relative to recording start
-  ax: number; // accelerationIncludingGravity x
-  ay: number;
-  az: number;
-  beta?: number; // rotation Euler angles, when present
-  gamma?: number;
-  orientation?: number;
-};
-
-const ZOOM_STEP = 0.05;
-const MAX_RECORDING_ZOOM = 0.4;
+import {
+  MEASUREMENT_SEGMENT_SEC,
+  isRecordingLongEnough,
+  measurementScheduleAt,
+} from "../../constants/measurement";
+import {
+  CameraCaptureMetadata,
+  getCameraZoomInfo,
+} from "../../lib/cameraZoom";
+import {
+  MIN_RECORDING_ZOOM_FACTOR,
+  RECORDING_ZOOM_FACTOR_STEP,
+  selectableMaximumZoomFactor,
+} from "../../lib/zoomCalibration";
+import { deleteLocalFilesQuietly } from "../../lib/fileCleanup";
+import {
+  WaveDepthCaptureView,
+  WaveDepthCameraReadyEvent,
+  WaveDepthCaptureErrorEvent,
+  WaveDepthRecordingFinishedEvent,
+} from "../../lib/waveDepthCapture";
 
 export default function RecordScreen() {
   const router = useRouter();
   const params = useLocalSearchParams();
   const { t } = useTranslation();
-  const cameraRef = useRef<CameraView>(null);
   const [permission, requestPermission] = useCameraPermissions();
   const [isRecording, setIsRecording] = useState(false);
-  const [recordingZoom, setRecordingZoom] = useState(0);
+  const [captureRequested, setCaptureRequested] = useState(false);
+  const [captureStarting, setCaptureStarting] = useState(false);
+  const [captureStopping, setCaptureStopping] = useState(false);
+  const [recordingZoomFactor, setRecordingZoomFactor] = useState(1);
+  const [deviceMaximumZoomFactor, setDeviceMaximumZoomFactor] = useState(1);
 
   // null = checking, true = present, false = absent
   const [sensorsAvailable, setSensorsAvailable] = useState<boolean | null>(null);
   const [sensorsAcked, setSensorsAcked] = useState(false);
 
-  const motionBufferRef = useRef<MotionSample[]>([]);
-  const motionSubRef = useRef<{ remove: () => void } | null>(null);
   const recordStartRef = useRef<number>(0);
 
   const registeredBalls = params.registeredBalls as string | undefined;
@@ -57,10 +62,13 @@ export default function RecordScreen() {
       setElapsedSec(0);
       return;
     }
-    const start = Date.now();
-    setElapsedSec(0);
-    const id = setInterval(() => {
+    const start = recordStartRef.current || Date.now();
+    const updateElapsed = () => {
       setElapsedSec(Math.floor((Date.now() - start) / 1000));
+    };
+    updateElapsed();
+    const id = setInterval(() => {
+      updateElapsed();
     }, 250);
     return () => clearInterval(id);
   }, [isRecording]);
@@ -69,15 +77,22 @@ export default function RecordScreen() {
     Math.floor(elapsedSec / 60) +
     ":" +
     String(elapsedSec % 60).padStart(2, "0");
+  const recordingPhase = measurementScheduleAt(elapsedSec);
+
+  const selectableZoomMaximum = selectableMaximumZoomFactor(
+    deviceMaximumZoomFactor
+  );
+  const captureBusy = isRecording || captureStarting || captureStopping;
 
   function changeZoom(delta: number) {
-    if (isRecording) return;
-    setRecordingZoom((current) =>
+    if (captureBusy) return;
+    setRecordingZoomFactor((current) =>
       Math.max(
-        0,
+        MIN_RECORDING_ZOOM_FACTOR,
         Math.min(
-          MAX_RECORDING_ZOOM,
-          Math.round((current + delta) / ZOOM_STEP) * ZOOM_STEP
+          selectableZoomMaximum,
+          Math.round((current + delta) / RECORDING_ZOOM_FACTOR_STEP) *
+            RECORDING_ZOOM_FACTOR_STEP
         )
       )
     );
@@ -94,97 +109,120 @@ export default function RecordScreen() {
       });
     return () => {
       cancelled = true;
-      // Belt-and-suspenders: stop any lingering subscription if the screen
-      // unmounts mid-recording.
-      motionSubRef.current?.remove();
-      motionSubRef.current = null;
     };
   }, []);
 
-  function startMotionCapture() {
-    motionBufferRef.current = [];
-    recordStartRef.current = Date.now();
-    DeviceMotion.setUpdateInterval(20); // 50 Hz
-    motionSubRef.current = DeviceMotion.addListener((d: DeviceMotionMeasurement) => {
-      const a = d.accelerationIncludingGravity ?? d.acceleration;
-      if (!a) return;
-      motionBufferRef.current.push({
-        t: Date.now() - recordStartRef.current,
-        ax: a.x ?? 0,
-        ay: a.y ?? 0,
-        az: a.z ?? 0,
-        beta: d.rotation?.beta,
-        gamma: d.rotation?.gamma,
-        orientation: d.orientation,
-      });
-    });
-  }
-
-  async function stopMotionCaptureAndPersist(): Promise<string | undefined> {
-    motionSubRef.current?.remove();
-    motionSubRef.current = null;
-    const buf = motionBufferRef.current;
-    motionBufferRef.current = [];
-    if (buf.length === 0) return undefined;
-    try {
-      const cacheDir = FileSystem.cacheDirectory ?? FileSystem.documentDirectory;
-      if (!cacheDir) return undefined;
-      const motionUri = cacheDir + "motion-" + Date.now() + ".json";
-      await FileSystem.writeAsStringAsync(motionUri, JSON.stringify(buf));
-      return motionUri;
-    } catch {
-      return undefined;
-    }
-  }
-
   async function toggleRecording() {
-    if (!cameraRef.current) return;
-
     if (isRecording) {
-      setIsRecording(false);
-      cameraRef.current.stopRecording();
+      setCaptureStopping(true);
+      setCaptureRequested(false);
     } else {
-      setIsRecording(true);
-      const useSensors = sensorsAvailable === true;
-      if (useSensors) startMotionCapture();
-      const recordStart = Date.now();
       try {
-        const video = await cameraRef.current.recordAsync();
-        const videoDurationMs = Date.now() - recordStart;
-        const motionUri = useSensors
-          ? await stopMotionCaptureAndPersist()
-          : undefined;
-        if (video?.uri) {
-          goToBallSeed(
-            video.uri,
-            motionUri,
-            videoDurationMs,
-            recordingZoom
+        const zoomInfo = await getCameraZoomInfo();
+        setDeviceMaximumZoomFactor(zoomInfo.maximumZoomFactor);
+        if (
+          recordingZoomFactor > 1 &&
+          zoomInfo.maximumZoomFactor <= 1
+        ) {
+          Alert.alert(
+            t("record.zoom_unavailable_title"),
+            t("record.zoom_unavailable_msg")
           );
+          return;
         }
       } catch {
-        if (useSensors) {
-          motionSubRef.current?.remove();
-          motionSubRef.current = null;
-          motionBufferRef.current = [];
+        if (recordingZoomFactor > 1) {
+          Alert.alert(
+            t("record.zoom_unavailable_title"),
+            t("record.zoom_unavailable_msg")
+          );
+          return;
         }
-        Alert.alert(t("record.error_record_title"), t("record.error_record_msg"));
       }
-      setIsRecording(false);
+      setCaptureStarting(true);
+      setCaptureRequested(true);
     }
+  }
+
+  function handleCameraReady(event: {
+    nativeEvent: WaveDepthCameraReadyEvent;
+  }) {
+    const maximumZoomFactor = selectableMaximumZoomFactor(
+      event.nativeEvent.maximumZoomFactor
+    );
+    setDeviceMaximumZoomFactor(maximumZoomFactor);
+    setRecordingZoomFactor((current) =>
+      Math.min(current, maximumZoomFactor)
+    );
+  }
+
+  function handleRecordingStarted() {
+    recordStartRef.current = Date.now();
+    setCaptureStarting(false);
+    setCaptureStopping(false);
+    setIsRecording(true);
+  }
+
+  function handleCaptureError(event: {
+    nativeEvent: WaveDepthCaptureErrorEvent;
+  }) {
+    setCaptureRequested(false);
+    setCaptureStarting(false);
+    setCaptureStopping(false);
+    setIsRecording(false);
+    Alert.alert(
+      t("record.error_record_title"),
+      event.nativeEvent.message || t("record.error_record_msg")
+    );
+  }
+
+  function handleRecordingFinished(event: {
+    nativeEvent: WaveDepthRecordingFinishedEvent;
+  }) {
+    const { uri, motionUri, captureMetadata } = event.nativeEvent;
+    const videoDurationMs = Number(event.nativeEvent.durationMs);
+    setCaptureRequested(false);
+    setCaptureStarting(false);
+    setCaptureStopping(false);
+    setIsRecording(false);
+
+    if (!uri) {
+      void deleteLocalFilesQuietly([motionUri]);
+      Alert.alert(t("record.error_record_title"), t("record.error_record_msg"));
+      return;
+    }
+    if (!isRecordingLongEnough(videoDurationMs)) {
+      Alert.alert(
+        t("record.recording_too_short_title"),
+        t("record.recording_too_short_msg", {
+          seconds: MEASUREMENT_SEGMENT_SEC,
+        })
+      );
+      void deleteLocalFilesQuietly([uri, motionUri]);
+      return;
+    }
+    goToBallSeed(
+      uri,
+      motionUri,
+      videoDurationMs,
+      captureMetadata?.zoomFactor ?? recordingZoomFactor,
+      captureMetadata
+    );
   }
 
   function goToBallSeed(
     videoUri: string,
     motionUri?: string,
     videoDurationMs?: number,
-    cameraZoom?: number
+    cameraZoomFactor?: number,
+    captureMetadata?: CameraCaptureMetadata
   ) {
     if (!hasBalls) {
       Alert.alert(
         t("record.register_first_title"),
         t("record.register_first_msg")
       );
+      void deleteLocalFilesQuietly([videoUri, motionUri]);
       return;
     }
 
@@ -196,8 +234,11 @@ export default function RecordScreen() {
     if (videoDurationMs !== undefined && videoDurationMs > 0) {
       navParams.videoDurationMs = String(Math.round(videoDurationMs));
     }
-    if (cameraZoom !== undefined) {
-      navParams.cameraZoom = cameraZoom.toFixed(2);
+    if (cameraZoomFactor !== undefined) {
+      navParams.cameraZoomFactor = cameraZoomFactor.toFixed(4);
+    }
+    if (captureMetadata) {
+      navParams.cameraMetadata = JSON.stringify(captureMetadata);
     }
 
     (router as any).push({
@@ -286,19 +327,27 @@ export default function RecordScreen() {
   return (
     <View style={styles.container}>
       <View style={{ flex: 1 }}>
-        <CameraView
-          ref={cameraRef}
+        <WaveDepthCaptureView
           style={StyleSheet.absoluteFill}
-          mode="video"
-          facing="back"
-          mute={true}
-          zoom={recordingZoom}
+          zoomFactor={recordingZoomFactor}
+          recordingRequested={captureRequested}
+          onCameraReady={handleCameraReady}
+          onRecordingStarted={handleRecordingStarted}
+          onRecordingFinished={handleRecordingFinished}
+          onCaptureError={handleCaptureError}
         />
 
         <View style={styles.topBar}>
           <Text style={styles.instruction}>
             {isRecording
-              ? t("record.recording_active")
+              ? recordingPhase.kind === "measurement"
+                ? t("record.recording_measurement_active", {
+                    number: recordingPhase.measurementIndex + 1,
+                    seconds: recordingPhase.secondsRemaining,
+                  })
+                : t("record.recording_movement_active", {
+                    seconds: recordingPhase.secondsRemaining,
+                  })
               : t("record.recording_ready")}
           </Text>
           <Text style={styles.ballCount}>{t("record.ball_registered")}</Text>
@@ -309,18 +358,23 @@ export default function RecordScreen() {
         <View style={styles.zoomPanel}>
           <Text style={styles.zoomLabel}>
             {t("record.zoom_label", {
-              percent: Math.round(recordingZoom * 100),
+              factor: recordingZoomFactor.toFixed(2),
             })}
           </Text>
           <View style={styles.zoomControls}>
             <Pressable
               accessibilityLabel={t("record.zoom_out")}
-              disabled={isRecording || recordingZoom <= 0}
-              onPress={() => changeZoom(-ZOOM_STEP)}
+              disabled={
+                captureBusy ||
+                recordingZoomFactor <= MIN_RECORDING_ZOOM_FACTOR
+              }
+              onPress={() => changeZoom(-RECORDING_ZOOM_FACTOR_STEP)}
               style={({ pressed }) => [
                 styles.zoomBtn,
-                (isRecording || recordingZoom <= 0) && styles.zoomBtnDisabled,
-                pressed && !isRecording && styles.zoomBtnPressed,
+                (captureBusy ||
+                  recordingZoomFactor <= MIN_RECORDING_ZOOM_FACTOR) &&
+                  styles.zoomBtnDisabled,
+                pressed && !captureBusy && styles.zoomBtnPressed,
               ]}
             >
               <Text style={styles.zoomBtnTxt}>-</Text>
@@ -332,7 +386,12 @@ export default function RecordScreen() {
                   {
                     width:
                       Math.round(
-                        (recordingZoom / MAX_RECORDING_ZOOM) * 100
+                        selectableZoomMaximum > MIN_RECORDING_ZOOM_FACTOR
+                          ? ((recordingZoomFactor - MIN_RECORDING_ZOOM_FACTOR) /
+                              (selectableZoomMaximum -
+                                MIN_RECORDING_ZOOM_FACTOR)) *
+                              100
+                          : 0
                       ) + "%" as `${number}%`,
                   },
                 ]}
@@ -341,21 +400,21 @@ export default function RecordScreen() {
             <Pressable
               accessibilityLabel={t("record.zoom_in")}
               disabled={
-                isRecording || recordingZoom >= MAX_RECORDING_ZOOM
+                captureBusy || recordingZoomFactor >= selectableZoomMaximum
               }
-              onPress={() => changeZoom(ZOOM_STEP)}
+              onPress={() => changeZoom(RECORDING_ZOOM_FACTOR_STEP)}
               style={({ pressed }) => [
                 styles.zoomBtn,
-                (isRecording || recordingZoom >= MAX_RECORDING_ZOOM) &&
+                (captureBusy || recordingZoomFactor >= selectableZoomMaximum) &&
                   styles.zoomBtnDisabled,
-                pressed && !isRecording && styles.zoomBtnPressed,
+                pressed && !captureBusy && styles.zoomBtnPressed,
               ]}
             >
               <Text style={styles.zoomBtnTxt}>+</Text>
             </Pressable>
           </View>
           <Text style={styles.zoomHint}>
-            {isRecording
+            {captureBusy
               ? t("record.zoom_locked")
               : t("record.zoom_before_recording")}
           </Text>
@@ -366,15 +425,17 @@ export default function RecordScreen() {
 
           <Pressable
             onPress={toggleRecording}
+            disabled={captureStarting || captureStopping}
             style={[
               styles.recordBtn,
-              isRecording && styles.recordBtnActive,
+              (isRecording || captureStopping) && styles.recordBtnActive,
+              (captureStarting || captureStopping) && styles.recordBtnDisabled,
             ]}
           >
             <View
               style={[
                 styles.recordInner,
-                isRecording && styles.recordInnerActive,
+                (isRecording || captureStopping) && styles.recordInnerActive,
               ]}
             />
           </Pressable>
@@ -518,6 +579,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   recordBtnActive: { borderColor: "#e24b4a" },
+  recordBtnDisabled: { opacity: 0.7 },
   recordInner: {
     width: 56,
     height: 56,

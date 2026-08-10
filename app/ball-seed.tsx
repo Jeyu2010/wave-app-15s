@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Image,
@@ -11,6 +11,12 @@ import {
 } from "react-native";
 import * as VideoThumbnails from "expo-video-thumbnails";
 import { Stack, useLocalSearchParams, useRouter } from "expo-router";
+import { useTranslation } from "react-i18next";
+import { seedFrameTimes } from "../constants/measurement";
+import {
+  deleteLocalFileQuietly,
+  deleteLocalFilesQuietly,
+} from "../lib/fileCleanup";
 
 type SeedPoint = {
   x: number;
@@ -21,55 +27,90 @@ export default function BallSeedScreen() {
   const router = useRouter();
   const params = useLocalSearchParams();
   const { width: viewportWidth } = useWindowDimensions();
+  const { t } = useTranslation();
 
   const videoUri = params.videoUri as string;
   const registeredBalls = params.registeredBalls as string;
   const motionUri = params.motionUri as string | undefined;
   const videoDurationMs = params.videoDurationMs as string | undefined;
+  const cameraZoomFactor = params.cameraZoomFactor as string | undefined;
   const cameraZoom = params.cameraZoom as string | undefined;
+  const cameraMetadata = params.cameraMetadata as string | undefined;
+  const frameUriRef = useRef<string | null>(null);
+  const handedOffRef = useRef(false);
+  const frameOptions = useMemo(
+    () => seedFrameTimes(Number(videoDurationMs)),
+    [videoDurationMs]
+  );
+  const [frameOptionIndex, setFrameOptionIndex] = useState(0);
+  const selectedFrameTimeMs = frameOptions[frameOptionIndex] ?? frameOptions[0];
 
   const [frame, setFrame] = useState<{
     uri: string;
     width: number;
     height: number;
   } | null>(null);
-  const [seed, setSeed] = useState<SeedPoint | null>(null);
+  const [seedCenter, setSeedCenter] = useState<SeedPoint | null>(null);
+  const [seedEdge, setSeedEdge] = useState<SeedPoint | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
+    setFrame(null);
+    setSeedCenter(null);
+    setSeedEdge(null);
+    setError(null);
     (async () => {
       try {
         const thumbnail = await VideoThumbnails.getThumbnailAsync(videoUri, {
-          time: 0,
+          time: selectedFrameTimeMs,
           quality: 1,
         });
-        if (cancelled) return;
+        if (cancelled) {
+          await deleteLocalFileQuietly(thumbnail.uri);
+          return;
+        }
+        const previousUri = frameUriRef.current;
+        frameUriRef.current = thumbnail.uri;
         setFrame({
           uri: thumbnail.uri,
           width: thumbnail.width ?? 1,
           height: thumbnail.height ?? 1,
         });
-      } catch (e) {
+        if (previousUri && previousUri !== thumbnail.uri) {
+          await deleteLocalFileQuietly(previousUri);
+        }
+      } catch {
         if (cancelled) return;
-        setError(e instanceof Error ? e.message : "Could not load first frame");
+        setError(t("ballSeed.error_load"));
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [videoUri]);
+  }, [selectedFrameTimeMs, t, videoUri]);
+
+  useEffect(() => {
+    return () => {
+      if (handedOffRef.current) return;
+      void deleteLocalFilesQuietly([
+        frameUriRef.current,
+        videoUri,
+        motionUri,
+      ]);
+    };
+  }, [motionUri, videoUri]);
 
   const zoomedSize = useMemo(() => {
     if (!frame) return { width: 0, height: 0 };
-    const width = Math.max(1800, viewportWidth * 5.5);
+    const width = viewportWidth * 3;
     return {
       width,
       height: width * (frame.height / Math.max(1, frame.width)),
     };
   }, [frame, viewportWidth]);
 
-  function moveCursor(locationX: number, locationY: number) {
+  function placeCirclePoint(locationX: number, locationY: number) {
     if (!frame) return;
     const x = Math.max(
       0,
@@ -79,25 +120,46 @@ export default function BallSeedScreen() {
       0,
       Math.min(frame.height, (locationY / zoomedSize.height) * frame.height)
     );
-    setSeed({ x, y });
+    const existingRadius =
+      seedCenter && seedEdge
+        ? Math.hypot(seedEdge.x - seedCenter.x, seedEdge.y - seedCenter.y)
+        : 0;
+    if (!seedCenter || (seedEdge && existingRadius >= 2)) {
+      setSeedCenter({ x, y });
+      setSeedEdge(null);
+    } else {
+      setSeedEdge({ x, y });
+    }
   }
 
+  const seedRadius =
+    seedCenter && seedEdge
+      ? Math.hypot(seedEdge.x - seedCenter.x, seedEdge.y - seedCenter.y)
+      : 0;
+  const validSeedCircle = seedRadius >= 2;
+
   function continueToProcessing() {
-    if (!frame || !seed) return;
+    if (!frame || !seedCenter || !validSeedCircle) return;
+    handedOffRef.current = true;
     const navParams: Record<string, string> = {
       videoUri,
       registeredBalls,
       ballSeed: JSON.stringify({
         id: 1,
-        x: seed.x,
-        y: seed.y,
+        x: seedCenter.x,
+        y: seedCenter.y,
+        pixelDiameter: seedRadius * 2,
         frameWidth: frame.width,
         frameHeight: frame.height,
+        timeMs: selectedFrameTimeMs,
+        thumbnailUri: frame.uri,
       }),
     };
     if (motionUri) navParams.motionUri = motionUri;
     if (videoDurationMs) navParams.videoDurationMs = videoDurationMs;
+    if (cameraZoomFactor) navParams.cameraZoomFactor = cameraZoomFactor;
     if (cameraZoom) navParams.cameraZoom = cameraZoom;
+    if (cameraMetadata) navParams.cameraMetadata = cameraMetadata;
 
     (router as any).replace({
       pathname: "/processing",
@@ -111,21 +173,56 @@ export default function BallSeedScreen() {
 
       <View style={styles.header}>
         <Pressable onPress={() => router.back()}>
-          <Text style={styles.backTxt}>← Back</Text>
+          <Text style={styles.backTxt}>{t("ballSeed.back")}</Text>
         </Pressable>
-        <Text style={styles.title}>Mark the ball</Text>
+        <Text style={styles.title}>{t("ballSeed.title")}</Text>
       </View>
 
       <Text style={styles.subtitle}>
-        Pan around the zoomed first frame, then tap the center of the ball.
+        {t("ballSeed.subtitle")}
       </Text>
+
+      <View style={styles.frameControls}>
+        <Pressable
+          accessibilityLabel={t("ballSeed.previous_frame")}
+          disabled={frameOptionIndex === 0}
+          onPress={() => setFrameOptionIndex((index) => Math.max(0, index - 1))}
+          style={[
+            styles.frameControlBtn,
+            frameOptionIndex === 0 && styles.frameControlBtnDisabled,
+          ]}
+        >
+          <Text style={styles.frameControlTxt}>−</Text>
+        </Pressable>
+        <Text style={styles.frameTimeTxt}>
+          {t("ballSeed.frame_time", {
+            seconds: (selectedFrameTimeMs / 1000).toFixed(1),
+          })}
+        </Text>
+        <Pressable
+          accessibilityLabel={t("ballSeed.next_frame")}
+          disabled={frameOptionIndex >= frameOptions.length - 1}
+          onPress={() =>
+            setFrameOptionIndex((index) =>
+              Math.min(frameOptions.length - 1, index + 1)
+            )
+          }
+          style={[
+            styles.frameControlBtn,
+            frameOptionIndex >= frameOptions.length - 1 &&
+              styles.frameControlBtnDisabled,
+          ]}
+        >
+          <Text style={styles.frameControlTxt}>+</Text>
+        </Pressable>
+      </View>
 
       {error && <Text style={styles.error}>{error}</Text>}
 
       {!frame && !error && (
         <View style={styles.loadingWrap}>
           <ActivityIndicator color="#4fc3f7" size="large" />
-          <Text style={styles.loadingTxt}>Loading first frame</Text>
+          <Text style={styles.loadingTxt}>{t("ballSeed.loading")}</Text>
         </View>
       )}
 
@@ -136,7 +233,7 @@ export default function BallSeedScreen() {
               <ScrollView horizontal bounces={false}>
                 <Pressable
                   onPress={(event) =>
-                    moveCursor(
+                    placeCirclePoint(
                       event.nativeEvent.locationX,
                       event.nativeEvent.locationY
                     )
@@ -160,18 +257,18 @@ export default function BallSeedScreen() {
                       },
                     ]}
                   />
-                  {seed && (
+                  {seedCenter && (
                     <View
                       pointerEvents="none"
                       style={[
                         styles.cursor,
                         {
                           left:
-                            (seed.x / Math.max(1, frame.width)) *
+                            (seedCenter.x / Math.max(1, frame.width)) *
                               zoomedSize.width -
                             23,
                           top:
-                            (seed.y / Math.max(1, frame.height)) *
+                            (seedCenter.y / Math.max(1, frame.height)) *
                               zoomedSize.height -
                             23,
                         },
@@ -181,6 +278,33 @@ export default function BallSeedScreen() {
                       <View style={styles.cursorV} />
                     </View>
                   )}
+                  {seedCenter && validSeedCircle && (
+                    <View
+                      pointerEvents="none"
+                      style={[
+                        styles.seedCircle,
+                        {
+                          width:
+                            (seedRadius * 2 * zoomedSize.width) /
+                            Math.max(1, frame.width),
+                          height:
+                            (seedRadius * 2 * zoomedSize.height) /
+                            Math.max(1, frame.height),
+                          borderRadius:
+                            (seedRadius * zoomedSize.width) /
+                            Math.max(1, frame.width),
+                          left:
+                            ((seedCenter.x - seedRadius) /
+                              Math.max(1, frame.width)) *
+                            zoomedSize.width,
+                          top:
+                            ((seedCenter.y - seedRadius) /
+                              Math.max(1, frame.height)) *
+                            zoomedSize.height,
+                        },
+                      ]}
+                    />
+                  )}
                 </Pressable>
               </ScrollView>
             </ScrollView>
@@ -188,11 +312,18 @@ export default function BallSeedScreen() {
 
           <Pressable
             onPress={continueToProcessing}
-            disabled={!seed}
-            style={[styles.nextBtn, !seed && styles.nextBtnDisabled]}
+            disabled={!validSeedCircle}
+            style={[
+              styles.nextBtn,
+              !validSeedCircle && styles.nextBtnDisabled,
+            ]}
           >
             <Text style={styles.nextTxt}>
-              {seed ? "Use this ball position" : "Tap the ball first"}
+              {validSeedCircle
+                ? t("ballSeed.use_circle")
+                : seedCenter
+                  ? t("ballSeed.tap_edge")
+                  : t("ballSeed.tap_center")}
             </Text>
           </Pressable>
         </>
@@ -229,7 +360,39 @@ const styles = StyleSheet.create({
     fontSize: 14,
     lineHeight: 20,
     paddingHorizontal: 16,
-    marginBottom: 14,
+    marginBottom: 8,
+  },
+  frameControls: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 12,
+    marginBottom: 10,
+  },
+  frameControlBtn: {
+    width: 36,
+    height: 32,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: "#2e5f83",
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "#0f1926",
+  },
+  frameControlBtnDisabled: {
+    opacity: 0.35,
+  },
+  frameControlTxt: {
+    color: "#8ed8ff",
+    fontSize: 20,
+    lineHeight: 22,
+  },
+  frameTimeTxt: {
+    minWidth: 120,
+    textAlign: "center",
+    color: "#c8d6e5",
+    fontSize: 12,
+    fontVariant: ["tabular-nums"],
   },
   loadingWrap: {
     flex: 1,
@@ -280,6 +443,12 @@ const styles = StyleSheet.create({
     width: 3,
     height: 46,
     backgroundColor: "#ff4d57",
+  },
+  seedCircle: {
+    position: "absolute",
+    borderWidth: 3,
+    borderColor: "#4fc3f7",
+    backgroundColor: "rgba(79, 195, 247, 0.08)",
   },
   nextBtn: {
     backgroundColor: "#4fc3f7",

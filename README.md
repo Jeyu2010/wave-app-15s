@@ -1,50 +1,37 @@
-# Welcome to your Expo app 👋
+# WaveDepth
 
-This is an [Expo](https://expo.dev) project created with [`create-expo-app`](https://www.npmjs.com/package/create-expo-app).
+WaveDepth is an iPhone app that estimates a nearshore depth profile from a
+tracked floating ball and the surrounding water motion. Measurement analysis
+runs on the device.
 
-## Get started
-
-1. Install dependencies
-
-   ```bash
-   npm install
-   ```
-
-2. Start the app
-
-   ```bash
-   npx expo start
-   ```
-
-In the output, you'll find options to open the app in a
-
-- [development build](https://docs.expo.dev/develop/development-builds/introduction/)
-- [Android emulator](https://docs.expo.dev/workflow/android-studio-emulator/)
-- [iOS simulator](https://docs.expo.dev/workflow/ios-simulator/)
-- [Expo Go](https://expo.dev/go), a limited sandbox for trying out app development with Expo
-
-You can start developing by editing the files inside the **app** directory. This project uses [file-based routing](https://docs.expo.dev/router/introduction).
-
-## Get a fresh project
-
-When you're ready, run:
+## Install
 
 ```bash
-npm run reset-project
+npm install
+cd ios
+pod install
 ```
 
-This command will move the starter code to the **app-example** directory and create a blank **app** directory where you can start developing.
+The iOS project, Podfile, and Podfile lock are versioned. CocoaPods output,
+Xcode build products, and local Xcode settings remain ignored.
 
-## Learn more
+## Run on iPhone
 
-To learn more about developing your project with Expo, look at the following resources:
+Open `ios/myapp.xcworkspace` in Xcode, select the `myapp` scheme and your
+iPhone, then build and run. Use the workspace, not the `.xcodeproj`, because
+the app uses CocoaPods. The first native build can take several minutes because
+React Native is compiled from source for compatibility with current Xcode.
 
-- [Expo documentation](https://docs.expo.dev/): Learn fundamentals, or go into advanced topics with our [guides](https://docs.expo.dev/guides).
-- [Learn Expo tutorial](https://docs.expo.dev/tutorial/introduction/): Follow a step-by-step tutorial where you'll create a project that runs on Android, iOS, and the web.
+For command-line development:
 
-## Join the community
+```bash
+npm run ios
+```
 
-Join our community of developers creating universal apps.
+## Verify
 
-- [Expo on GitHub](https://github.com/expo/expo): View our open source platform and contribute.
-- [Discord community](https://chat.expo.dev): Chat with Expo users and ask questions.
+```bash
+npm test -- --runInBand
+npx tsc --noEmit
+npm run lint
+```

@@ -12,6 +12,7 @@ import {
 } from "react-native";
 import { useRouter } from "expo-router";
 import { useTranslation } from "react-i18next";
+import { saveMeasurementResult } from "../../lib/measurementResultStore";
 
 type MeasurementPoint = {
   id: number;
@@ -51,7 +52,7 @@ export default function InputScreen() {
     );
   }
 
-  function calculate() {
+  async function calculate() {
     const T = parseFloat(period);
     const As = parseFloat(refAmplitude);
 
@@ -78,14 +79,10 @@ export default function InputScreen() {
       return;
     }
 
-    // Pass data to results screen via URL params
+    const resultId = await saveMeasurementResult({ T, As, points: validPoints });
     (router as any).push({
       pathname: "/results",
-      params: {
-        T: T.toString(),
-        As: As.toString(),
-        points: JSON.stringify(validPoints),
-      },
+      params: { resultId },
     });
   }
 
