@@ -8,9 +8,11 @@ import {
   ActivityIndicator,
   Linking,
 } from "react-native";
-import { useCameraPermissions } from "expo-camera";
+import { CameraView, useCameraPermissions } from "expo-camera";
 import { useRouter, useLocalSearchParams } from "expo-router";
 import { DeviceMotion } from "expo-sensors";
+import type { DeviceMotionMeasurement } from "expo-sensors";
+import * as FileSystem from "expo-file-system/legacy";
 import { useTranslation } from "react-i18next";
 import {
   MEASUREMENT_SEGMENT_SEC,
@@ -28,16 +30,28 @@ import {
 } from "../../lib/zoomCalibration";
 import { deleteLocalFilesQuietly } from "../../lib/fileCleanup";
 import {
+  isWaveDepthCaptureViewAvailable,
   WaveDepthCaptureView,
   WaveDepthCameraReadyEvent,
   WaveDepthCaptureErrorEvent,
   WaveDepthRecordingFinishedEvent,
 } from "../../lib/waveDepthCapture";
 
+type FallbackMotionSample = {
+  t: number;
+  ax: number;
+  ay: number;
+  az: number;
+  beta?: number;
+  gamma?: number;
+  orientation?: number;
+};
+
 export default function RecordScreen() {
   const router = useRouter();
   const params = useLocalSearchParams();
   const { t } = useTranslation();
+  const fallbackCameraRef = useRef<CameraView>(null);
   const [permission, requestPermission] = useCameraPermissions();
   const [isRecording, setIsRecording] = useState(false);
   const [captureRequested, setCaptureRequested] = useState(false);
@@ -51,6 +65,8 @@ export default function RecordScreen() {
   const [sensorsAcked, setSensorsAcked] = useState(false);
 
   const recordStartRef = useRef<number>(0);
+  const fallbackMotionBufferRef = useRef<FallbackMotionSample[]>([]);
+  const fallbackMotionSubRef = useRef<{ remove: () => void } | null>(null);
 
   const registeredBalls = params.registeredBalls as string | undefined;
   const hasBalls = !!registeredBalls;
@@ -109,10 +125,129 @@ export default function RecordScreen() {
       });
     return () => {
       cancelled = true;
+      fallbackMotionSubRef.current?.remove();
+      fallbackMotionSubRef.current = null;
+      fallbackMotionBufferRef.current = [];
     };
   }, []);
 
+  function startFallbackMotionCapture() {
+    fallbackMotionBufferRef.current = [];
+    DeviceMotion.setUpdateInterval(20);
+    fallbackMotionSubRef.current = DeviceMotion.addListener(
+      (measurement: DeviceMotionMeasurement) => {
+        const acceleration =
+          measurement.accelerationIncludingGravity ?? measurement.acceleration;
+        if (!acceleration) return;
+        fallbackMotionBufferRef.current.push({
+          t: Date.now() - recordStartRef.current,
+          ax: acceleration.x ?? 0,
+          ay: acceleration.y ?? 0,
+          az: acceleration.z ?? 0,
+          beta: measurement.rotation?.beta,
+          gamma: measurement.rotation?.gamma,
+          orientation: measurement.orientation,
+        });
+      }
+    );
+  }
+
+  async function stopFallbackMotionCapture(): Promise<string | undefined> {
+    fallbackMotionSubRef.current?.remove();
+    fallbackMotionSubRef.current = null;
+    const samples = fallbackMotionBufferRef.current;
+    fallbackMotionBufferRef.current = [];
+    if (samples.length === 0) return undefined;
+    try {
+      const directory =
+        FileSystem.cacheDirectory ?? FileSystem.documentDirectory;
+      if (!directory) return undefined;
+      const motionUri = directory + "motion-" + Date.now() + ".json";
+      await FileSystem.writeAsStringAsync(motionUri, JSON.stringify(samples));
+      return motionUri;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function resetCaptureState() {
+    setCaptureRequested(false);
+    setCaptureStarting(false);
+    setCaptureStopping(false);
+    setIsRecording(false);
+  }
+
+  function finishRecording(
+    uri: string | undefined,
+    durationMs: number,
+    motionUri?: string,
+    cameraZoomFactor: number = 1,
+    captureMetadata?: CameraCaptureMetadata
+  ) {
+    resetCaptureState();
+
+    if (!uri) {
+      void deleteLocalFilesQuietly([motionUri]);
+      Alert.alert(t("record.error_record_title"), t("record.error_record_msg"));
+      return;
+    }
+    if (!isRecordingLongEnough(durationMs)) {
+      Alert.alert(
+        t("record.recording_too_short_title"),
+        t("record.recording_too_short_msg", {
+          seconds: MEASUREMENT_SEGMENT_SEC,
+        })
+      );
+      void deleteLocalFilesQuietly([uri, motionUri]);
+      return;
+    }
+    goToBallSeed(
+      uri,
+      motionUri,
+      durationMs,
+      cameraZoomFactor,
+      captureMetadata
+    );
+  }
+
+  async function toggleFallbackRecording() {
+    const camera = fallbackCameraRef.current;
+    if (!camera) return;
+
+    if (isRecording) {
+      setCaptureStopping(true);
+      camera.stopRecording();
+      return;
+    }
+
+    setCaptureStarting(true);
+    recordStartRef.current = Date.now();
+    const useSensors = sensorsAvailable === true;
+    if (useSensors) startFallbackMotionCapture();
+    setIsRecording(true);
+    setCaptureStarting(false);
+
+    try {
+      const video = await camera.recordAsync();
+      const durationMs = Date.now() - recordStartRef.current;
+      const motionUri = useSensors
+        ? await stopFallbackMotionCapture()
+        : undefined;
+      finishRecording(video?.uri, durationMs, motionUri, 1);
+    } catch {
+      fallbackMotionSubRef.current?.remove();
+      fallbackMotionSubRef.current = null;
+      fallbackMotionBufferRef.current = [];
+      resetCaptureState();
+      Alert.alert(t("record.error_record_title"), t("record.error_record_msg"));
+    }
+  }
+
   async function toggleRecording() {
+    if (!isWaveDepthCaptureViewAvailable || !WaveDepthCaptureView) {
+      await toggleFallbackRecording();
+      return;
+    }
     if (isRecording) {
       setCaptureStopping(true);
       setCaptureRequested(false);
@@ -166,10 +301,7 @@ export default function RecordScreen() {
   function handleCaptureError(event: {
     nativeEvent: WaveDepthCaptureErrorEvent;
   }) {
-    setCaptureRequested(false);
-    setCaptureStarting(false);
-    setCaptureStopping(false);
-    setIsRecording(false);
+    resetCaptureState();
     Alert.alert(
       t("record.error_record_title"),
       event.nativeEvent.message || t("record.error_record_msg")
@@ -181,30 +313,10 @@ export default function RecordScreen() {
   }) {
     const { uri, motionUri, captureMetadata } = event.nativeEvent;
     const videoDurationMs = Number(event.nativeEvent.durationMs);
-    setCaptureRequested(false);
-    setCaptureStarting(false);
-    setCaptureStopping(false);
-    setIsRecording(false);
-
-    if (!uri) {
-      void deleteLocalFilesQuietly([motionUri]);
-      Alert.alert(t("record.error_record_title"), t("record.error_record_msg"));
-      return;
-    }
-    if (!isRecordingLongEnough(videoDurationMs)) {
-      Alert.alert(
-        t("record.recording_too_short_title"),
-        t("record.recording_too_short_msg", {
-          seconds: MEASUREMENT_SEGMENT_SEC,
-        })
-      );
-      void deleteLocalFilesQuietly([uri, motionUri]);
-      return;
-    }
-    goToBallSeed(
+    finishRecording(
       uri,
-      motionUri,
       videoDurationMs,
+      motionUri,
       captureMetadata?.zoomFactor ?? recordingZoomFactor,
       captureMetadata
     );
@@ -327,15 +439,31 @@ export default function RecordScreen() {
   return (
     <View style={styles.container}>
       <View style={{ flex: 1 }}>
-        <WaveDepthCaptureView
-          style={StyleSheet.absoluteFill}
-          zoomFactor={recordingZoomFactor}
-          recordingRequested={captureRequested}
-          onCameraReady={handleCameraReady}
-          onRecordingStarted={handleRecordingStarted}
-          onRecordingFinished={handleRecordingFinished}
-          onCaptureError={handleCaptureError}
-        />
+        {isWaveDepthCaptureViewAvailable && WaveDepthCaptureView ? (
+          <WaveDepthCaptureView
+            style={StyleSheet.absoluteFill}
+            zoomFactor={recordingZoomFactor}
+            recordingRequested={captureRequested}
+            onCameraReady={handleCameraReady}
+            onRecordingStarted={handleRecordingStarted}
+            onRecordingFinished={handleRecordingFinished}
+            onCaptureError={handleCaptureError}
+          />
+        ) : (
+          <CameraView
+            ref={fallbackCameraRef}
+            style={StyleSheet.absoluteFill}
+            mode="video"
+            facing="back"
+            mute
+            videoQuality="1080p"
+            videoStabilizationMode="off"
+            zoom={0}
+            onMountError={(error) =>
+              handleCaptureError({ nativeEvent: error })
+            }
+          />
+        )}
 
         <View style={styles.topBar}>
           <Text style={styles.instruction}>
@@ -414,7 +542,9 @@ export default function RecordScreen() {
             </Pressable>
           </View>
           <Text style={styles.zoomHint}>
-            {captureBusy
+            {!isWaveDepthCaptureViewAvailable
+              ? t("record.zoom_requires_updated_build")
+              : captureBusy
               ? t("record.zoom_locked")
               : t("record.zoom_before_recording")}
           </Text>

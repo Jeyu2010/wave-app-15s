@@ -111,15 +111,25 @@ function collectColorStats(imageData, cx, cy, minRadius, maxRadius) {
   let satMin = 100, satMax = 0, valMin = 100, valMax = 0;
   const chromaSum = [0, 0, 0];
   const chromaSqSum = [0, 0, 0];
+  let hueVectorX = 0, hueVectorY = 0, hueWeight = 0;
   let count = 0;
-  const minR2 = minRadius * minRadius;
-  const maxR2 = maxRadius * maxRadius;
+  const innerRadius = Math.max(0, minRadius);
+  const outerRadius = Math.max(innerRadius, maxRadius);
+  const minR2 = innerRadius * innerRadius;
+  const maxR2 = outerRadius * outerRadius;
+  const scanRadius = Math.ceil(outerRadius);
+  const centerX = Math.round(cx);
+  const centerY = Math.round(cy);
 
-  for (let dy = -maxRadius; dy <= maxRadius; dy++) {
-    for (let dx = -maxRadius; dx <= maxRadius; dx++) {
+  // Canvas ImageData can only be indexed at integer pixel coordinates. Circle
+  // centers and radii come from gestures and are normally fractional. Starting
+  // these loops at a fractional radius made every typed-array lookup undefined,
+  // leaving the hue histogram empty and incorrectly defaulting its peak to red.
+  for (let dy = -scanRadius; dy <= scanRadius; dy++) {
+    for (let dx = -scanRadius; dx <= scanRadius; dx++) {
       const distanceSq = dx*dx + dy*dy;
       if (distanceSq < minR2 || distanceSq > maxR2) continue;
-      const px = cx + dx, py = cy + dy;
+      const px = centerX + dx, py = centerY + dy;
       if (px < 0 || py < 0 || px >= w || py >= h) continue;
       const i = (py * w + px) * 4;
       const hsv = rgbToHsv(d[i], d[i+1], d[i+2]);
@@ -132,7 +142,12 @@ function collectColorStats(imageData, cx, cy, minRadius, maxRadius) {
       }
       if (hsv.s >= 4) {
         const bin = Math.min(35, Math.floor(hsv.h / 10));
-        hueHist[bin] += Math.max(0.1, hsv.s / 100);
+        const weight = Math.max(0.1, hsv.s / 100);
+        const hueRadians = hsv.h * Math.PI / 180;
+        hueHist[bin] += weight;
+        hueVectorX += Math.cos(hueRadians) * weight;
+        hueVectorY += Math.sin(hueRadians) * weight;
+        hueWeight += weight;
       }
       if (hsv.s < satMin) satMin = hsv.s;
       if (hsv.s > satMax) satMax = hsv.s;
@@ -161,13 +176,22 @@ function collectColorStats(imageData, cx, cy, minRadius, maxRadius) {
     valMax: valMax,
     chromaticMean: mean,
     chromaticStd: std,
+    averageHue: hueWeight > 0
+      ? (Math.atan2(hueVectorY, hueVectorX) * 180 / Math.PI + 360) % 360
+      : null,
     count: count
   };
 }
 
-function buildProfile(imageData, cx, cy, radius, sensitivity) {
+function buildProfile(imageData, cx, cy, radius, sensitivity, averageWholeCircle) {
   const safeRadius = Math.max(3, radius);
   const foreground = collectColorStats(imageData, cx, cy, 0, safeRadius * 0.92);
+  // Keep the tracking profile's existing inset sample so edge water does not
+  // weaken detection. Registration separately samples the complete fitted
+  // circle only to determine the color name shown to the user.
+  const colorAverage = averageWholeCircle
+    ? collectColorStats(imageData, cx, cy, 0, safeRadius)
+    : foreground;
   const background = collectColorStats(
     imageData,
     cx,
@@ -199,6 +223,9 @@ function buildProfile(imageData, cx, cy, radius, sensitivity) {
       Math.min(foreground.valMax + sp.valExpand, 100)
     ],
     huePeak: peakBin * 10 + 5,
+    averageHue: colorAverage && colorAverage.averageHue !== null
+      ? Math.round(colorAverage.averageHue)
+      : peakBin * 10 + 5,
     sensitivity: sensitivity || 'med',
     foregroundChromaticMean: foreground.chromaticMean,
     foregroundChromaticStd: foreground.chromaticStd,
@@ -1634,7 +1661,14 @@ window.addEventListener('message', function(e) {
 
     if (msg.type === 'sampleColor') {
       const imageData = mainCtx.getImageData(0, 0, mainCanvas.width, mainCanvas.height);
-      const profile = buildProfile(imageData, msg.x, msg.y, msg.radius || 25, msg.sensitivity);
+      const profile = buildProfile(
+        imageData,
+        msg.x,
+        msg.y,
+        msg.radius || 25,
+        msg.sensitivity,
+        true
+      );
       window.ReactNativeWebView.postMessage(JSON.stringify({
         type: 'colorProfile',
         profile: profile

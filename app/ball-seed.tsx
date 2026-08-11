@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Image,
+  PanResponder,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -17,11 +18,19 @@ import {
   deleteLocalFileQuietly,
   deleteLocalFilesQuietly,
 } from "../lib/fileCleanup";
-
-type SeedPoint = {
-  x: number;
-  y: number;
-};
+import {
+  BALL_CIRCLE_NUDGE_DISPLAY_PX,
+  MAX_BALL_CIRCLE_ZOOM,
+  MIN_BALL_CIRCLE_ZOOM,
+  ballCircleViewportTransform,
+  clampBallCircle,
+  clampBallCircleZoom,
+  createInitialBallCircle,
+  moveBallCircle,
+  resizeBallCircle,
+  viewportPointToImagePoint,
+} from "../lib/ballRegistration";
+import type { BallCircleSelection } from "../lib/ballRegistration";
 
 export default function BallSeedScreen() {
   const router = useRouter();
@@ -50,15 +59,144 @@ export default function BallSeedScreen() {
     width: number;
     height: number;
   } | null>(null);
-  const [seedCenter, setSeedCenter] = useState<SeedPoint | null>(null);
-  const [seedEdge, setSeedEdge] = useState<SeedPoint | null>(null);
+  const [circleSelection, setCircleSelection] =
+    useState<BallCircleSelection | null>(null);
+  const [zoomLevel, setZoomLevel] = useState(MIN_BALL_CIRCLE_ZOOM);
+  const [zoomFocus, setZoomFocus] = useState({ x: 0, y: 0 });
   const [error, setError] = useState<string | null>(null);
+
+  const frameCanvasWidth = Math.max(280, viewportWidth - 24);
+  const frameCanvasHeight = Math.min(
+    420,
+    Math.max(280, frameCanvasWidth * 0.92)
+  );
+  const viewportTransform = ballCircleViewportTransform(
+    frame?.width ?? 1,
+    frame?.height ?? 1,
+    frameCanvasWidth,
+    frameCanvasHeight,
+    zoomLevel,
+    zoomFocus.x,
+    zoomFocus.y
+  );
+  const displayScale = viewportTransform.scale;
+  const circleSelectionRef = useRef<BallCircleSelection | null>(null);
+  const frameRef = useRef(frame);
+  const displayScaleRef = useRef(displayScale);
+  const zoomLevelRef = useRef(zoomLevel);
+  const zoomFocusRef = useRef(zoomFocus);
+  const gestureStartRef = useRef<{
+    selection: BallCircleSelection;
+    mode: "move" | "resize";
+  } | null>(null);
+  const canvasPanStartRef = useRef<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    circleSelectionRef.current = circleSelection;
+    frameRef.current = frame;
+    displayScaleRef.current = displayScale;
+    zoomLevelRef.current = zoomLevel;
+    zoomFocusRef.current = zoomFocus;
+  }, [circleSelection, displayScale, frame, zoomFocus, zoomLevel]);
+
+  const circlePanResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponder: () => true,
+        onPanResponderGrant: (event) => {
+          const selection = circleSelectionRef.current;
+          if (!selection) return;
+          const displayedDiameter =
+            selection.radius * displayScaleRef.current * 2;
+          const { locationX, locationY } = event.nativeEvent;
+          const resizeZoneStart = Math.max(
+            displayedDiameter * 0.62,
+            displayedDiameter - 48
+          );
+          gestureStartRef.current = {
+            selection,
+            mode:
+              locationX >= resizeZoneStart && locationY >= resizeZoneStart
+                ? "resize"
+                : "move",
+          };
+        },
+        onPanResponderMove: (_event, gesture) => {
+          const start = gestureStartRef.current;
+          const currentFrame = frameRef.current;
+          if (!start || !currentFrame) return;
+          setCircleSelection(
+            start.mode === "resize"
+              ? resizeBallCircle(
+                  start.selection,
+                  (gesture.dx + gesture.dy) / 2,
+                  displayScaleRef.current,
+                  currentFrame.width,
+                  currentFrame.height
+                )
+              : moveBallCircle(
+                  start.selection,
+                  gesture.dx,
+                  gesture.dy,
+                  displayScaleRef.current,
+                  currentFrame.width,
+                  currentFrame.height
+                )
+          );
+        },
+        onPanResponderRelease: () => {
+          gestureStartRef.current = null;
+        },
+        onPanResponderTerminate: () => {
+          gestureStartRef.current = null;
+        },
+      }),
+    []
+  );
+
+  const canvasPanResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => false,
+        onMoveShouldSetPanResponder: (_event, gesture) =>
+          zoomLevelRef.current > MIN_BALL_CIRCLE_ZOOM &&
+          Math.hypot(gesture.dx, gesture.dy) > 3,
+        onPanResponderGrant: () => {
+          canvasPanStartRef.current = zoomFocusRef.current;
+        },
+        onPanResponderMove: (_event, gesture) => {
+          const start = canvasPanStartRef.current;
+          const currentFrame = frameRef.current;
+          if (!start || !currentFrame) return;
+          const scale = Math.max(0.0001, displayScaleRef.current);
+          setZoomFocus({
+            x: Math.max(
+              0,
+              Math.min(currentFrame.width, start.x - gesture.dx / scale)
+            ),
+            y: Math.max(
+              0,
+              Math.min(currentFrame.height, start.y - gesture.dy / scale)
+            ),
+          });
+        },
+        onPanResponderRelease: () => {
+          canvasPanStartRef.current = null;
+        },
+        onPanResponderTerminate: () => {
+          canvasPanStartRef.current = null;
+        },
+      }),
+    []
+  );
 
   useEffect(() => {
     let cancelled = false;
     setFrame(null);
-    setSeedCenter(null);
-    setSeedEdge(null);
+    setCircleSelection(null);
+    setZoomLevel(MIN_BALL_CIRCLE_ZOOM);
+    setZoomFocus({ x: 0, y: 0 });
     setError(null);
     (async () => {
       try {
@@ -72,11 +210,16 @@ export default function BallSeedScreen() {
         }
         const previousUri = frameUriRef.current;
         frameUriRef.current = thumbnail.uri;
-        setFrame({
+        const nextFrame = {
           uri: thumbnail.uri,
           width: thumbnail.width ?? 1,
           height: thumbnail.height ?? 1,
-        });
+        };
+        setFrame(nextFrame);
+        setCircleSelection(
+          createInitialBallCircle(nextFrame.width, nextFrame.height)
+        );
+        setZoomFocus({ x: nextFrame.width / 2, y: nextFrame.height / 2 });
         if (previousUri && previousUri !== thumbnail.uri) {
           await deleteLocalFileQuietly(previousUri);
         }
@@ -101,53 +244,80 @@ export default function BallSeedScreen() {
     };
   }, [motionUri, videoUri]);
 
-  const zoomedSize = useMemo(() => {
-    if (!frame) return { width: 0, height: 0 };
-    const width = viewportWidth * 3;
-    return {
-      width,
-      height: width * (frame.height / Math.max(1, frame.width)),
-    };
-  }, [frame, viewportWidth]);
-
-  function placeCirclePoint(locationX: number, locationY: number) {
+  function handleFrameTap(locationX: number, locationY: number) {
     if (!frame) return;
-    const x = Math.max(
-      0,
-      Math.min(frame.width, (locationX / zoomedSize.width) * frame.width)
+    const point = viewportPointToImagePoint(
+      locationX,
+      locationY,
+      viewportTransform,
+      frame.width,
+      frame.height
     );
-    const y = Math.max(
-      0,
-      Math.min(frame.height, (locationY / zoomedSize.height) * frame.height)
+    if (!point) return;
+    const current =
+      circleSelection ?? createInitialBallCircle(frame.width, frame.height);
+    setCircleSelection(
+      clampBallCircle(
+        { ...current, x: point.x, y: point.y },
+        frame.width,
+        frame.height
+      )
     );
-    const existingRadius =
-      seedCenter && seedEdge
-        ? Math.hypot(seedEdge.x - seedCenter.x, seedEdge.y - seedCenter.y)
-        : 0;
-    if (!seedCenter || (seedEdge && existingRadius >= 2)) {
-      setSeedCenter({ x, y });
-      setSeedEdge(null);
-    } else {
-      setSeedEdge({ x, y });
-    }
   }
 
-  const seedRadius =
-    seedCenter && seedEdge
-      ? Math.hypot(seedEdge.x - seedCenter.x, seedEdge.y - seedCenter.y)
-      : 0;
-  const validSeedCircle = seedRadius >= 2;
+  function nudgeCircle(displayDeltaX: number, displayDeltaY: number) {
+    if (!frame || !circleSelection) return;
+    setCircleSelection(
+      moveBallCircle(
+        circleSelection,
+        displayDeltaX,
+        displayDeltaY,
+        displayScale,
+        frame.width,
+        frame.height
+      )
+    );
+  }
+
+  function adjustCircleSize(direction: -1 | 1) {
+    if (!frame || !circleSelection) return;
+    setCircleSelection(
+      resizeBallCircle(
+        circleSelection,
+        direction * BALL_CIRCLE_NUDGE_DISPLAY_PX,
+        displayScale,
+        frame.width,
+        frame.height
+      )
+    );
+  }
+
+  function adjustZoom(direction: -1 | 1) {
+    if (!frame) return;
+    const nextZoom = clampBallCircleZoom(zoomLevel + direction);
+    if (nextZoom === zoomLevel) return;
+    const focus = circleSelection ?? {
+      x: frame.width / 2,
+      y: frame.height / 2,
+      radius: 0,
+    };
+    setZoomFocus({ x: focus.x, y: focus.y });
+    setZoomLevel(nextZoom);
+  }
+
+  const seedRadius = circleSelection?.radius ?? 0;
+  const validSeedCircle = circleSelection !== null && seedRadius >= 3;
 
   function continueToProcessing() {
-    if (!frame || !seedCenter || !validSeedCircle) return;
+    if (!frame || !circleSelection || !validSeedCircle) return;
     handedOffRef.current = true;
     const navParams: Record<string, string> = {
       videoUri,
       registeredBalls,
       ballSeed: JSON.stringify({
         id: 1,
-        x: seedCenter.x,
-        y: seedCenter.y,
+        x: circleSelection.x,
+        y: circleSelection.y,
         pixelDiameter: seedRadius * 2,
         frameWidth: frame.width,
         frameHeight: frame.height,
@@ -178,156 +348,248 @@ export default function BallSeedScreen() {
         <Text style={styles.title}>{t("ballSeed.title")}</Text>
       </View>
 
-      <Text style={styles.subtitle}>
-        {t("ballSeed.subtitle")}
-      </Text>
+      <ScrollView
+        style={styles.content}
+        contentContainerStyle={styles.contentContainer}
+        contentInsetAdjustmentBehavior="never"
+        automaticallyAdjustContentInsets={false}
+      >
+        <Text style={styles.subtitle}>{t("ballSeed.subtitle")}</Text>
 
-      <View style={styles.frameControls}>
-        <Pressable
-          accessibilityLabel={t("ballSeed.previous_frame")}
-          disabled={frameOptionIndex === 0}
-          onPress={() => setFrameOptionIndex((index) => Math.max(0, index - 1))}
-          style={[
-            styles.frameControlBtn,
-            frameOptionIndex === 0 && styles.frameControlBtnDisabled,
-          ]}
-        >
-          <Text style={styles.frameControlTxt}>−</Text>
-        </Pressable>
-        <Text style={styles.frameTimeTxt}>
-          {t("ballSeed.frame_time", {
-            seconds: (selectedFrameTimeMs / 1000).toFixed(1),
-          })}
-        </Text>
-        <Pressable
-          accessibilityLabel={t("ballSeed.next_frame")}
-          disabled={frameOptionIndex >= frameOptions.length - 1}
-          onPress={() =>
-            setFrameOptionIndex((index) =>
-              Math.min(frameOptions.length - 1, index + 1)
-            )
-          }
-          style={[
-            styles.frameControlBtn,
-            frameOptionIndex >= frameOptions.length - 1 &&
-              styles.frameControlBtnDisabled,
-          ]}
-        >
-          <Text style={styles.frameControlTxt}>+</Text>
-        </Pressable>
-      </View>
-
-      {error && <Text style={styles.error}>{error}</Text>}
-
-      {!frame && !error && (
-        <View style={styles.loadingWrap}>
-          <ActivityIndicator color="#4fc3f7" size="large" />
-          <Text style={styles.loadingTxt}>{t("ballSeed.loading")}</Text>
-        </View>
-      )}
-
-      {frame && (
-        <>
-          <View style={styles.viewer}>
-            <ScrollView bounces={false}>
-              <ScrollView horizontal bounces={false}>
-                <Pressable
-                  onPress={(event) =>
-                    placeCirclePoint(
-                      event.nativeEvent.locationX,
-                      event.nativeEvent.locationY
-                    )
-                  }
-                  style={[
-                    styles.zoomSurface,
-                    {
-                      width: zoomedSize.width,
-                      height: zoomedSize.height,
-                    },
-                  ]}
-                >
-                  <Image
-                    source={{ uri: frame.uri }}
-                    resizeMode="stretch"
-                    style={[
-                      styles.frameImage,
-                      {
-                        width: zoomedSize.width,
-                        height: zoomedSize.height,
-                      },
-                    ]}
-                  />
-                  {seedCenter && (
-                    <View
-                      pointerEvents="none"
-                      style={[
-                        styles.cursor,
-                        {
-                          left:
-                            (seedCenter.x / Math.max(1, frame.width)) *
-                              zoomedSize.width -
-                            23,
-                          top:
-                            (seedCenter.y / Math.max(1, frame.height)) *
-                              zoomedSize.height -
-                            23,
-                        },
-                      ]}
-                    >
-                      <View style={styles.cursorH} />
-                      <View style={styles.cursorV} />
-                    </View>
-                  )}
-                  {seedCenter && validSeedCircle && (
-                    <View
-                      pointerEvents="none"
-                      style={[
-                        styles.seedCircle,
-                        {
-                          width:
-                            (seedRadius * 2 * zoomedSize.width) /
-                            Math.max(1, frame.width),
-                          height:
-                            (seedRadius * 2 * zoomedSize.height) /
-                            Math.max(1, frame.height),
-                          borderRadius:
-                            (seedRadius * zoomedSize.width) /
-                            Math.max(1, frame.width),
-                          left:
-                            ((seedCenter.x - seedRadius) /
-                              Math.max(1, frame.width)) *
-                            zoomedSize.width,
-                          top:
-                            ((seedCenter.y - seedRadius) /
-                              Math.max(1, frame.height)) *
-                            zoomedSize.height,
-                        },
-                      ]}
-                    />
-                  )}
-                </Pressable>
-              </ScrollView>
-            </ScrollView>
-          </View>
-
+        <View style={styles.frameControls}>
           <Pressable
-            onPress={continueToProcessing}
-            disabled={!validSeedCircle}
+            accessibilityRole="button"
+            accessibilityLabel={t("ballSeed.previous_frame")}
+            disabled={frameOptionIndex === 0}
+            onPress={() =>
+              setFrameOptionIndex((index) => Math.max(0, index - 1))
+            }
             style={[
-              styles.nextBtn,
-              !validSeedCircle && styles.nextBtnDisabled,
+              styles.frameControlBtn,
+              frameOptionIndex === 0 && styles.frameControlBtnDisabled,
             ]}
           >
-            <Text style={styles.nextTxt}>
-              {validSeedCircle
-                ? t("ballSeed.use_circle")
-                : seedCenter
-                  ? t("ballSeed.tap_edge")
-                  : t("ballSeed.tap_center")}
-            </Text>
+            <Text style={styles.frameControlTxt}>−</Text>
           </Pressable>
-        </>
-      )}
+          <Text style={styles.frameTimeTxt}>
+            {t("ballSeed.frame_time", {
+              seconds: (selectedFrameTimeMs / 1000).toFixed(1),
+            })}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={t("ballSeed.next_frame")}
+            disabled={frameOptionIndex >= frameOptions.length - 1}
+            onPress={() =>
+              setFrameOptionIndex((index) =>
+                Math.min(frameOptions.length - 1, index + 1)
+              )
+            }
+            style={[
+              styles.frameControlBtn,
+              frameOptionIndex >= frameOptions.length - 1 &&
+                styles.frameControlBtnDisabled,
+            ]}
+          >
+            <Text style={styles.frameControlTxt}>+</Text>
+          </Pressable>
+        </View>
+
+        {error && <Text style={styles.error}>{error}</Text>}
+
+        {!frame && !error && (
+          <View style={styles.loadingWrap}>
+            <ActivityIndicator color="#4fc3f7" size="large" />
+            <Text style={styles.loadingTxt}>{t("ballSeed.loading")}</Text>
+          </View>
+        )}
+
+        {frame && (
+          <>
+            <View style={styles.zoomControls}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("record.zoom_out")}
+                disabled={zoomLevel <= MIN_BALL_CIRCLE_ZOOM}
+                onPress={() => adjustZoom(-1)}
+                style={[
+                  styles.zoomBtn,
+                  zoomLevel <= MIN_BALL_CIRCLE_ZOOM &&
+                    styles.zoomBtnDisabled,
+                ]}
+              >
+                <Text style={styles.zoomBtnText}>−</Text>
+              </Pressable>
+              <Text style={styles.zoomLabel}>
+                {t("record.zoom_label", { factor: zoomLevel.toFixed(0) })}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("record.zoom_in")}
+                disabled={zoomLevel >= MAX_BALL_CIRCLE_ZOOM}
+                onPress={() => adjustZoom(1)}
+                style={[
+                  styles.zoomBtn,
+                  zoomLevel >= MAX_BALL_CIRCLE_ZOOM &&
+                    styles.zoomBtnDisabled,
+                ]}
+              >
+                <Text style={styles.zoomBtnText}>+</Text>
+              </Pressable>
+            </View>
+
+            <View
+              style={[
+                styles.viewer,
+                { width: frameCanvasWidth, height: frameCanvasHeight },
+              ]}
+            >
+              <Pressable
+                onPress={(event) =>
+                  handleFrameTap(
+                    event.nativeEvent.locationX,
+                    event.nativeEvent.locationY
+                  )
+                }
+                style={[
+                  styles.frameCanvas,
+                  { width: frameCanvasWidth, height: frameCanvasHeight },
+                ]}
+                {...canvasPanResponder.panHandlers}
+              >
+                <Image
+                  source={{ uri: frame.uri }}
+                  resizeMode="stretch"
+                  style={[
+                    styles.frameImage,
+                    {
+                      left: viewportTransform.left,
+                      top: viewportTransform.top,
+                      width: viewportTransform.renderedWidth,
+                      height: viewportTransform.renderedHeight,
+                    },
+                  ]}
+                />
+                {circleSelection && validSeedCircle && (
+                  <View
+                    accessibilityLabel={t(
+                      "ballRegister.circle_accessibility"
+                    )}
+                    style={[
+                      styles.seedCircle,
+                      {
+                        width: seedRadius * 2 * displayScale,
+                        height: seedRadius * 2 * displayScale,
+                        borderRadius: seedRadius * displayScale,
+                        left:
+                          viewportTransform.left +
+                          (circleSelection.x - seedRadius) * displayScale,
+                        top:
+                          viewportTransform.top +
+                          (circleSelection.y - seedRadius) * displayScale,
+                      },
+                    ]}
+                    {...circlePanResponder.panHandlers}
+                  >
+                    <View pointerEvents="none" style={styles.circleCrossH} />
+                    <View pointerEvents="none" style={styles.circleCrossV} />
+                    <View pointerEvents="none" style={styles.resizeHandle}>
+                      <View style={styles.resizeHandleDot} />
+                    </View>
+                  </View>
+                )}
+              </Pressable>
+            </View>
+
+            <View style={styles.moveControls}>
+              <Text style={styles.moveLabel}>
+                {t("ballRegister.circle_move")}
+              </Text>
+              <View style={styles.movePad}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("ballRegister.circle_up")}
+                  onPress={() =>
+                    nudgeCircle(0, -BALL_CIRCLE_NUDGE_DISPLAY_PX)
+                  }
+                  style={styles.moveBtn}
+                >
+                  <Text style={styles.moveBtnText}>↑</Text>
+                </Pressable>
+                <View style={styles.moveMiddleRow}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={t("ballRegister.circle_left")}
+                    onPress={() =>
+                      nudgeCircle(-BALL_CIRCLE_NUDGE_DISPLAY_PX, 0)
+                    }
+                    style={styles.moveBtn}
+                  >
+                    <Text style={styles.moveBtnText}>←</Text>
+                  </Pressable>
+                  <View style={styles.movePadCenter}>
+                    <View style={styles.movePadDot} />
+                  </View>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={t("ballRegister.circle_right")}
+                    onPress={() =>
+                      nudgeCircle(BALL_CIRCLE_NUDGE_DISPLAY_PX, 0)
+                    }
+                    style={styles.moveBtn}
+                  >
+                    <Text style={styles.moveBtnText}>→</Text>
+                  </Pressable>
+                </View>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("ballRegister.circle_down")}
+                  onPress={() =>
+                    nudgeCircle(0, BALL_CIRCLE_NUDGE_DISPLAY_PX)
+                  }
+                  style={styles.moveBtn}
+                >
+                  <Text style={styles.moveBtnText}>↓</Text>
+                </Pressable>
+              </View>
+            </View>
+
+            <View style={styles.sizeControls}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("ballRegister.circle_smaller")}
+                onPress={() => adjustCircleSize(-1)}
+                style={styles.sizeBtn}
+              >
+                <Text style={styles.sizeBtnText}>−</Text>
+              </Pressable>
+              <Text style={styles.sizeLabel}>
+                {t("ballRegister.circle_size")}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("ballRegister.circle_larger")}
+                onPress={() => adjustCircleSize(1)}
+                style={styles.sizeBtn}
+              >
+                <Text style={styles.sizeBtnText}>+</Text>
+              </Pressable>
+            </View>
+
+            <Pressable
+              accessibilityRole="button"
+              onPress={continueToProcessing}
+              disabled={!validSeedCircle}
+              style={[
+                styles.nextBtn,
+                !validSeedCircle && styles.nextBtnDisabled,
+              ]}
+            >
+              <Text style={styles.nextTxt}>{t("ballSeed.use_circle")}</Text>
+            </Pressable>
+          </>
+        )}
+      </ScrollView>
     </View>
   );
 }
@@ -354,6 +616,12 @@ const styles = StyleSheet.create({
     color: "#e8f0fe",
     fontSize: 20,
     fontWeight: "800",
+  },
+  content: {
+    flex: 1,
+  },
+  contentContainer: {
+    paddingBottom: 24,
   },
   subtitle: {
     color: "#8ca0bd",
@@ -394,10 +662,44 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontVariant: ["tabular-nums"],
   },
-  loadingWrap: {
-    flex: 1,
+  zoomControls: {
+    flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
+    gap: 14,
+    marginBottom: 10,
+  },
+  zoomBtn: {
+    width: 48,
+    height: 40,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "#4fc3f7",
+    backgroundColor: "#111e2e",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  zoomBtnDisabled: {
+    opacity: 0.35,
+  },
+  zoomBtnText: {
+    color: "#e8f0fe",
+    fontSize: 23,
+    lineHeight: 25,
+    fontWeight: "600",
+  },
+  zoomLabel: {
+    minWidth: 100,
+    color: "#9eb1c8",
+    fontSize: 13,
+    fontWeight: "600",
+    textAlign: "center",
+    fontVariant: ["tabular-nums"],
+  },
+  loadingWrap: {
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 80,
   },
   loadingTxt: {
     color: "#8ca0bd",
@@ -408,47 +710,136 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
   },
   viewer: {
-    flex: 1,
-    marginHorizontal: 12,
+    alignSelf: "center",
     borderRadius: 10,
     overflow: "hidden",
     backgroundColor: "#000",
     borderWidth: 1,
     borderColor: "#1e2d42",
   },
-  zoomSurface: {
+  frameCanvas: {
     backgroundColor: "#000",
     position: "relative",
   },
   frameImage: {
     position: "absolute",
-    left: 0,
-    top: 0,
-  },
-  cursor: {
-    position: "absolute",
-    width: 46,
-    height: 46,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  cursorH: {
-    position: "absolute",
-    width: 46,
-    height: 3,
-    backgroundColor: "#ff4d57",
-  },
-  cursorV: {
-    position: "absolute",
-    width: 3,
-    height: 46,
-    backgroundColor: "#ff4d57",
   },
   seedCircle: {
     position: "absolute",
     borderWidth: 3,
     borderColor: "#4fc3f7",
-    backgroundColor: "rgba(79, 195, 247, 0.08)",
+    backgroundColor: "rgba(79, 195, 247, 0.12)",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  circleCrossH: {
+    position: "absolute",
+    width: 24,
+    height: 2,
+    borderRadius: 1,
+    backgroundColor: "rgba(255,255,255,0.9)",
+  },
+  circleCrossV: {
+    position: "absolute",
+    width: 2,
+    height: 24,
+    borderRadius: 1,
+    backgroundColor: "rgba(255,255,255,0.9)",
+  },
+  resizeHandle: {
+    position: "absolute",
+    width: 40,
+    height: 40,
+    right: -9,
+    bottom: -9,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  resizeHandleDot: {
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    borderWidth: 3,
+    borderColor: "#fff",
+    backgroundColor: "#4fc3f7",
+  },
+  moveControls: {
+    marginTop: 10,
+    alignItems: "center",
+  },
+  moveLabel: {
+    color: "#9eb1c8",
+    fontSize: 13,
+    fontWeight: "600",
+    marginBottom: 6,
+  },
+  movePad: {
+    alignItems: "center",
+    gap: 4,
+  },
+  moveMiddleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+  },
+  moveBtn: {
+    width: 48,
+    height: 44,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "#4fc3f7",
+    backgroundColor: "#111e2e",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  moveBtnText: {
+    color: "#e8f0fe",
+    fontSize: 23,
+    lineHeight: 25,
+    fontWeight: "600",
+  },
+  movePadCenter: {
+    width: 48,
+    height: 44,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  movePadDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: "#4fc3f7",
+  },
+  sizeControls: {
+    marginTop: 10,
+    marginHorizontal: 16,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 14,
+  },
+  sizeBtn: {
+    width: 48,
+    height: 44,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "#4fc3f7",
+    backgroundColor: "#111e2e",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  sizeBtnText: {
+    color: "#e8f0fe",
+    fontSize: 25,
+    lineHeight: 27,
+    fontWeight: "600",
+  },
+  sizeLabel: {
+    minWidth: 92,
+    color: "#9eb1c8",
+    fontSize: 13,
+    fontWeight: "600",
+    textAlign: "center",
   },
   nextBtn: {
     backgroundColor: "#4fc3f7",

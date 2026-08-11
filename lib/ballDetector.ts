@@ -3,6 +3,7 @@ export type ColorProfile = {
     satRange: [number, number];
     valRange: [number, number];
     huePeak: number;
+    averageHue?: number;
     sensitivity?: 'low' | 'med' | 'high';
     foregroundChromaticMean?: [number, number, number];
     foregroundChromaticStd?: [number, number, number];

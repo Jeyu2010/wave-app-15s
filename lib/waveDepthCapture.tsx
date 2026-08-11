@@ -1,10 +1,14 @@
+import type { ComponentType } from "react";
 import {
   NativeSyntheticEvent,
+  NativeModules,
+  Platform,
   requireNativeComponent,
   StyleProp,
+  UIManager,
   ViewStyle,
 } from "react-native";
-import { CameraCaptureMetadata } from "./cameraZoom";
+import type { CameraCaptureMetadata } from "./cameraZoom";
 
 export type WaveDepthCameraReadyEvent = {
   maximumZoomFactor: number;
@@ -22,7 +26,7 @@ export type WaveDepthCaptureErrorEvent = {
   message: string;
 };
 
-type NativeWaveDepthCaptureProps = {
+export type NativeWaveDepthCaptureProps = {
   style?: StyleProp<ViewStyle>;
   zoomFactor: number;
   recordingRequested: boolean;
@@ -40,5 +44,39 @@ type NativeWaveDepthCaptureProps = {
   ) => void;
 };
 
-export const WaveDepthCaptureView =
-  requireNativeComponent<NativeWaveDepthCaptureProps>("WaveDepthCaptureView");
+function nativeCaptureViewIsRegistered(): boolean {
+  if (
+    Platform.OS !== "ios" ||
+    NativeModules.WaveDepthCameraZoom == null
+  ) {
+    return false;
+  }
+  try {
+    const managerWithAvailabilityCheck = UIManager as typeof UIManager & {
+      hasViewManagerConfig?: (name: string) => boolean;
+    };
+    if (managerWithAvailabilityCheck.hasViewManagerConfig) {
+      return managerWithAvailabilityCheck.hasViewManagerConfig(
+        "WaveDepthCaptureView"
+      );
+    }
+    return UIManager.getViewManagerConfig("WaveDepthCaptureView") != null;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Expo Go and older installed builds do not contain the custom capture view.
+ * Checking before render prevents React Native's fatal "view config not found"
+ * red screen while preserving the calibrated native path in updated builds.
+ */
+export const isWaveDepthCaptureViewAvailable =
+  nativeCaptureViewIsRegistered();
+
+export const WaveDepthCaptureView: ComponentType<NativeWaveDepthCaptureProps> | null =
+  isWaveDepthCaptureViewAvailable
+    ? requireNativeComponent<NativeWaveDepthCaptureProps>(
+        "WaveDepthCaptureView"
+      )
+    : null;

@@ -1,0 +1,215 @@
+export type BallCircleSelection = {
+  x: number;
+  y: number;
+  radius: number;
+};
+
+export const MIN_BALL_CIRCLE_RADIUS_PX = 3;
+/** Fine movement used by both iPhone circle editors, measured on screen. */
+export const BALL_CIRCLE_NUDGE_DISPLAY_PX = 4;
+export const MIN_BALL_CIRCLE_ZOOM = 1;
+export const MAX_BALL_CIRCLE_ZOOM = 10;
+
+export type BallCircleViewportTransform = {
+  scale: number;
+  left: number;
+  top: number;
+  renderedWidth: number;
+  renderedHeight: number;
+};
+
+function clamp(value: number, minimum: number, maximum: number): number {
+  return Math.max(minimum, Math.min(maximum, value));
+}
+
+export function clampBallCircleZoom(zoom: number): number {
+  return clamp(
+    Number.isFinite(zoom) ? zoom : MIN_BALL_CIRCLE_ZOOM,
+    MIN_BALL_CIRCLE_ZOOM,
+    MAX_BALL_CIRCLE_ZOOM
+  );
+}
+
+/**
+ * Fits an original-resolution image into an editor viewport, then applies an
+ * editor-only zoom around an original-image focus point. All returned values
+ * are display coordinates; callers keep the circle in original pixels.
+ */
+export function ballCircleViewportTransform(
+  imageWidth: number,
+  imageHeight: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  zoom: number,
+  focusX: number,
+  focusY: number
+): BallCircleViewportTransform {
+  const safeImageWidth = Math.max(1, imageWidth);
+  const safeImageHeight = Math.max(1, imageHeight);
+  const safeViewportWidth = Math.max(1, viewportWidth);
+  const safeViewportHeight = Math.max(1, viewportHeight);
+  const fittedScale = Math.min(
+    safeViewportWidth / safeImageWidth,
+    safeViewportHeight / safeImageHeight
+  );
+  const scale = fittedScale * clampBallCircleZoom(zoom);
+  const renderedWidth = safeImageWidth * scale;
+  const renderedHeight = safeImageHeight * scale;
+  const safeFocusX = clamp(
+    Number.isFinite(focusX) ? focusX : safeImageWidth / 2,
+    0,
+    safeImageWidth
+  );
+  const safeFocusY = clamp(
+    Number.isFinite(focusY) ? focusY : safeImageHeight / 2,
+    0,
+    safeImageHeight
+  );
+  const left =
+    renderedWidth <= safeViewportWidth
+      ? (safeViewportWidth - renderedWidth) / 2
+      : clamp(
+          safeViewportWidth / 2 - safeFocusX * scale,
+          safeViewportWidth - renderedWidth,
+          0
+        );
+  const top =
+    renderedHeight <= safeViewportHeight
+      ? (safeViewportHeight - renderedHeight) / 2
+      : clamp(
+          safeViewportHeight / 2 - safeFocusY * scale,
+          safeViewportHeight - renderedHeight,
+          0
+        );
+
+  return { scale, left, top, renderedWidth, renderedHeight };
+}
+
+export function viewportPointToImagePoint(
+  viewportX: number,
+  viewportY: number,
+  transform: BallCircleViewportTransform,
+  imageWidth: number,
+  imageHeight: number
+): { x: number; y: number } | undefined {
+  const x = (viewportX - transform.left) / transform.scale;
+  const y = (viewportY - transform.top) / transform.scale;
+  if (x < 0 || y < 0 || x > imageWidth || y > imageHeight) return undefined;
+  return { x, y };
+}
+
+export function clampBallCircle(
+  selection: BallCircleSelection,
+  imageWidth: number,
+  imageHeight: number
+): BallCircleSelection {
+  const safeWidth = Math.max(1, imageWidth);
+  const safeHeight = Math.max(1, imageHeight);
+  const maximumRadius = Math.max(
+    0.5,
+    Math.min(safeWidth, safeHeight) / 2
+  );
+  const minimumRadius = Math.min(
+    MIN_BALL_CIRCLE_RADIUS_PX,
+    maximumRadius
+  );
+  const radius = clamp(
+    Number.isFinite(selection.radius) ? selection.radius : minimumRadius,
+    minimumRadius,
+    maximumRadius
+  );
+  return {
+    x: clamp(
+      Number.isFinite(selection.x) ? selection.x : safeWidth / 2,
+      radius,
+      safeWidth - radius
+    ),
+    y: clamp(
+      Number.isFinite(selection.y) ? selection.y : safeHeight / 2,
+      radius,
+      safeHeight - radius
+    ),
+    radius,
+  };
+}
+
+export function createInitialBallCircle(
+  imageWidth: number,
+  imageHeight: number
+): BallCircleSelection {
+  const safeWidth = Math.max(1, imageWidth);
+  const safeHeight = Math.max(1, imageHeight);
+  return clampBallCircle(
+    {
+      x: safeWidth / 2,
+      y: safeHeight / 2,
+      radius: Math.max(
+        MIN_BALL_CIRCLE_RADIUS_PX,
+        Math.min(safeWidth, safeHeight) * 0.18
+      ),
+    },
+    safeWidth,
+    safeHeight
+  );
+}
+
+export function moveBallCircle(
+  selection: BallCircleSelection,
+  displayDeltaX: number,
+  displayDeltaY: number,
+  imageToDisplayScale: number,
+  imageWidth: number,
+  imageHeight: number
+): BallCircleSelection {
+  const scale =
+    Number.isFinite(imageToDisplayScale) && imageToDisplayScale > 0
+      ? imageToDisplayScale
+      : 1;
+  return clampBallCircle(
+    {
+      ...selection,
+      x: selection.x + displayDeltaX / scale,
+      y: selection.y + displayDeltaY / scale,
+    },
+    imageWidth,
+    imageHeight
+  );
+}
+
+export function resizeBallCircle(
+  selection: BallCircleSelection,
+  displayRadiusDelta: number,
+  imageToDisplayScale: number,
+  imageWidth: number,
+  imageHeight: number
+): BallCircleSelection {
+  const scale =
+    Number.isFinite(imageToDisplayScale) && imageToDisplayScale > 0
+      ? imageToDisplayScale
+      : 1;
+  const maximumAtCenter = Math.max(
+    MIN_BALL_CIRCLE_RADIUS_PX,
+    Math.min(
+      selection.x,
+      imageWidth - selection.x,
+      selection.y,
+      imageHeight - selection.y
+    )
+  );
+  return {
+    ...selection,
+    radius: clamp(
+      selection.radius + displayRadiusDelta / scale,
+      Math.min(MIN_BALL_CIRCLE_RADIUS_PX, maximumAtCenter),
+      maximumAtCenter
+    ),
+  };
+}
+
+/** Accepts both decimal-point and decimal-comma iPhone keyboards. */
+export function parseBallDiameterMeters(value: string): number | undefined {
+  const normalized = value.trim().replace(/\s+/g, "").replace(",", ".");
+  if (!/^\d*(?:\.\d*)?$/.test(normalized)) return undefined;
+  const diameter = Number(normalized);
+  return Number.isFinite(diameter) && diameter > 0 ? diameter : undefined;
+}

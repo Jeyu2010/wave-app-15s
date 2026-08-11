@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useMemo } from "react";
 import {
   View,
   Text,
@@ -10,6 +10,8 @@ import {
   Alert,
   ActivityIndicator,
   useWindowDimensions,
+  PanResponder,
+  Keyboard,
 } from "react-native";
 import * as ImagePicker from "expo-image-picker";
 import { WebView } from "react-native-webview";
@@ -22,6 +24,15 @@ import {
   loadImage,
   sampleColor,
 } from "../lib/visionEngine";
+import {
+  BALL_CIRCLE_NUDGE_DISPLAY_PX,
+  clampBallCircle,
+  createInitialBallCircle,
+  moveBallCircle,
+  parseBallDiameterMeters,
+  resizeBallCircle,
+} from "../lib/ballRegistration";
+import type { BallCircleSelection } from "../lib/ballRegistration";
 
 type RegisteredBall = {
   id: number;
@@ -30,13 +41,6 @@ type RegisteredBall = {
   colorName: string;
   colorHex: string;
   diameter: string;
-};
-
-type TapMarker = {
-  imgX: number;
-  imgY: number;
-  displayX: number;
-  displayY: number;
 };
 
 export default function BallRegisterScreen() {
@@ -63,11 +67,100 @@ export default function BallRegisterScreen() {
 
   const [ball, setBall] = useState<RegisteredBall | null>(null);
   const [sensitivity, setSensitivity] = useState<'low' | 'med' | 'high'>('med');
-  const [tapMarker, setTapMarker] = useState<TapMarker | null>(null);
-  const [edgeMarker, setEdgeMarker] = useState<TapMarker | null>(null);
+  const [circleSelection, setCircleSelection] =
+    useState<BallCircleSelection | null>(null);
+  const [proceeding, setProceeding] = useState(false);
+  const proceedingRef = useRef(false);
   const photoViewportWidth = Math.max(280, viewportWidth - 32);
-  const photoZoomWidth = Math.max(640, photoViewportWidth * 2);
-  const photoZoomHeight = 600;
+  const photoCanvasWidth = photoViewportWidth;
+  const photoCanvasHeight = Math.min(
+    460,
+    Math.max(320, photoViewportWidth * 1.1)
+  );
+  const photoScale = imgDims
+    ? Math.min(
+        photoCanvasWidth / imgDims.width,
+        photoCanvasHeight / imgDims.height
+      )
+    : 1;
+  const displayedPhotoWidth = (imgDims?.width ?? 0) * photoScale;
+  const displayedPhotoHeight = (imgDims?.height ?? 0) * photoScale;
+  const photoOffsetX = (photoCanvasWidth - displayedPhotoWidth) / 2;
+  const photoOffsetY = (photoCanvasHeight - displayedPhotoHeight) / 2;
+  const circleSelectionRef = useRef<BallCircleSelection | null>(null);
+  const imgDimsRef = useRef(imgDims);
+  const photoScaleRef = useRef(photoScale);
+  const gestureStartRef = useRef<{
+    selection: BallCircleSelection;
+    mode: "move" | "resize";
+  } | null>(null);
+
+  useEffect(() => {
+    circleSelectionRef.current = circleSelection;
+    imgDimsRef.current = imgDims;
+    photoScaleRef.current = photoScale;
+  }, [circleSelection, imgDims, photoScale]);
+
+  const circlePanResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponder: () => true,
+        onPanResponderGrant: (event) => {
+          const selection = circleSelectionRef.current;
+          if (!selection) return;
+          const displayedDiameter = selection.radius * photoScaleRef.current * 2;
+          const { locationX, locationY } = event.nativeEvent;
+          // Keep most of even a very small circle available for moving. A
+          // fixed 48-point corner zone would otherwise turn the whole circle
+          // into a resize target once its displayed diameter fell below 48.
+          const resizeZoneStart = Math.max(
+            displayedDiameter * 0.62,
+            displayedDiameter - 48
+          );
+          const isResizeHandle =
+            locationX >= resizeZoneStart && locationY >= resizeZoneStart;
+          gestureStartRef.current = {
+            selection,
+            mode: isResizeHandle ? "resize" : "move",
+          };
+        },
+        onPanResponderMove: (_event, gesture) => {
+          const start = gestureStartRef.current;
+          const dimensions = imgDimsRef.current;
+          if (!start || !dimensions) return;
+          if (start.mode === "resize") {
+            setCircleSelection(
+              resizeBallCircle(
+                start.selection,
+                (gesture.dx + gesture.dy) / 2,
+                photoScaleRef.current,
+                dimensions.width,
+                dimensions.height
+              )
+            );
+          } else {
+            setCircleSelection(
+              moveBallCircle(
+                start.selection,
+                gesture.dx,
+                gesture.dy,
+                photoScaleRef.current,
+                dimensions.width,
+                dimensions.height
+              )
+            );
+          }
+        },
+        onPanResponderRelease: () => {
+          gestureStartRef.current = null;
+        },
+        onPanResponderTerminate: () => {
+          gestureStartRef.current = null;
+        },
+      }),
+    []
+  );
 
   async function takePhoto() {
     try {
@@ -84,8 +177,7 @@ export default function BallRegisterScreen() {
         // from false → true for this photo.
         setEngineReady(false);
         setCurrentPhoto(uri);
-        setTapMarker(null);
-        setEdgeMarker(null);
+        setCircleSelection(null);
         setStep("loading");
       }
     } catch {
@@ -112,6 +204,7 @@ export default function BallRegisterScreen() {
         const dims = await loadImage(webviewRef, currentPhoto);
         if (cancelled) return;
         setImgDims(dims);
+        setCircleSelection(createInitialBallCircle(dims.width, dims.height));
         setStep("tap");
       } catch {
         if (cancelled) return;
@@ -136,73 +229,71 @@ export default function BallRegisterScreen() {
     } catch {}
   }
 
-  function handleTap(event: any) {
+  function handlePhotoTap(event: any) {
     if (!engineReady || !imgDims || detecting) return;
 
     const { locationX, locationY } = event.nativeEvent;
 
-    const scale = Math.min(
-      photoZoomWidth / imgDims.width,
-      photoZoomHeight / imgDims.height
-    );
-
-    const displayedWidth = imgDims.width * scale;
-    const displayedHeight = imgDims.height * scale;
-    const offsetX = (photoZoomWidth - displayedWidth) / 2;
-    const offsetY = (photoZoomHeight - displayedHeight) / 2;
-
-    const imgX = Math.round((locationX - offsetX) / scale);
-    const imgY = Math.round((locationY - offsetY) / scale);
+    const imgX = (locationX - photoOffsetX) / photoScale;
+    const imgY = (locationY - photoOffsetY) / photoScale;
 
     if (imgX < 0 || imgY < 0 || imgX > imgDims.width || imgY > imgDims.height) {
-      Alert.alert(
-        t("ballRegister.err_tap_on_ball_title"),
-        t("ballRegister.err_tap_on_ball_msg")
-      );
       return;
     }
-    const marker = {
-      imgX,
-      imgY,
-      displayX: offsetX + imgX * scale,
-      displayY: offsetY + imgY * scale,
-    };
-    const existingRadius =
-      tapMarker && edgeMarker
-        ? Math.hypot(
-            edgeMarker.imgX - tapMarker.imgX,
-            edgeMarker.imgY - tapMarker.imgY
-          )
-        : 0;
-    if (!tapMarker || (edgeMarker && existingRadius >= 3)) {
-      setTapMarker(marker);
-      setEdgeMarker(null);
-    } else {
-      setEdgeMarker(marker);
-    }
+    const current =
+      circleSelection ?? createInitialBallCircle(imgDims.width, imgDims.height);
+    setCircleSelection(
+      clampBallCircle(
+        { ...current, x: imgX, y: imgY },
+        imgDims.width,
+        imgDims.height
+      )
+    );
   }
 
-  const selectedRadius =
-    tapMarker && edgeMarker
-      ? Math.hypot(
-          edgeMarker.imgX - tapMarker.imgX,
-          edgeMarker.imgY - tapMarker.imgY
-        )
-      : 0;
-  const validCircle = selectedRadius >= 3;
+  function adjustCircleSize(direction: -1 | 1) {
+    if (!circleSelection || !imgDims) return;
+    const imageStep = Math.max(2, Math.min(imgDims.width, imgDims.height) * 0.02);
+    setCircleSelection(
+      resizeBallCircle(
+        circleSelection,
+        direction * imageStep * photoScale,
+        photoScale,
+        imgDims.width,
+        imgDims.height
+      )
+    );
+  }
+
+  function nudgeCircle(displayDeltaX: number, displayDeltaY: number) {
+    if (!circleSelection || !imgDims || detecting) return;
+    setCircleSelection(
+      moveBallCircle(
+        circleSelection,
+        displayDeltaX,
+        displayDeltaY,
+        photoScale,
+        imgDims.width,
+        imgDims.height
+      )
+    );
+  }
+
+  const selectedRadius = circleSelection?.radius ?? 0;
+  const validCircle = circleSelection !== null && selectedRadius >= 3;
 
   async function confirmBallPosition() {
-    if (!engineReady || !tapMarker || !validCircle || detecting) return;
+    if (!engineReady || !circleSelection || !validCircle || detecting) return;
 
     setDetecting(true);
 
     try {
-      // The user-drawn circle is the foreground ball. The vision engine also
+      // The positioned circle is the foreground ball. The vision engine also
       // samples a surrounding ring so water/background colors are learned.
       const profile = await sampleColor(
         webviewRef,
-        tapMarker.imgX,
-        tapMarker.imgY,
+        circleSelection.x,
+        circleSelection.y,
         selectedRadius,
         sensitivity
       );
@@ -213,7 +304,8 @@ export default function BallRegisterScreen() {
         return;
       }
 
-      const colorInfo = hueToColorName(profile.huePeak);
+      const sampledHue = profile.averageHue ?? profile.huePeak;
+      const colorInfo = hueToColorName(sampledHue);
 
       const newBall: RegisteredBall = {
         id: 1,
@@ -260,15 +352,14 @@ export default function BallRegisterScreen() {
     setBall(null);
     setCurrentPhoto(null);
     setImgDims(null);
-    setTapMarker(null);
-    setEdgeMarker(null);
+    setCircleSelection(null);
     setStep("photo");
   }
 
   function proceed() {
-    if (!ball) return;
-    const d = parseFloat(ball.diameter);
-    if (isNaN(d) || d <= 0) {
+    if (!ball || proceedingRef.current) return;
+    const diameterM = parseBallDiameterMeters(ball.diameter);
+    if (diameterM === undefined) {
       Alert.alert(
         t("ballRegister.err_missing_diameter_title"),
         t("ballRegister.err_missing_diameter_msg", {
@@ -277,21 +368,32 @@ export default function BallRegisterScreen() {
       );
       return;
     }
-
-    (router as any).push({
-      pathname: returnTo,
-      params: {
-        registeredBalls: JSON.stringify([
-          {
-            id: ball.id,
-            colorProfile: ball.colorProfile,
-            colorName: ball.colorName,
-            colorHex: ball.colorHex,
-            diameter: d,
-          },
-        ]),
-      },
-    });
+    proceedingRef.current = true;
+    setProceeding(true);
+    Keyboard.dismiss();
+    try {
+      (router as any).replace({
+        pathname: returnTo,
+        params: {
+          registeredBalls: JSON.stringify([
+            {
+              id: ball.id,
+              colorProfile: ball.colorProfile,
+              colorName: ball.colorName,
+              colorHex: ball.colorHex,
+              diameter: diameterM,
+            },
+          ]),
+        },
+      });
+    } catch {
+      proceedingRef.current = false;
+      setProceeding(false);
+      Alert.alert(
+        t("ballRegister.err_title"),
+        t("ballRegister.err_could_not_continue")
+      );
+    }
   }
 
   const showEngine = step === "loading" || step === "tap";
@@ -351,11 +453,7 @@ export default function BallRegisterScreen() {
         {step === "tap" && currentPhoto && (
           <View>
             <Text style={styles.subtitle}>
-              {tapMarker
-                ? validCircle
-                  ? t("ballRegister.circle_ready")
-                  : t("ballRegister.tap_edge")
-                : t("ballRegister.tap_center")}
+              {t("ballRegister.adjust_circle")}
             </Text>
             <View style={styles.sensRow}>
               <Text style={styles.sensLabel}>{t("ballRegister.color_match")}</Text>
@@ -375,96 +473,142 @@ export default function BallRegisterScreen() {
                 );
               })}
             </View>
-            <View style={styles.photoWrap}>
-              <ScrollView
-                style={{ flex: 1 }}
-                contentContainerStyle={{ flexGrow: 1 }}
+            <View
+              style={[
+                styles.photoWrap,
+                { width: photoCanvasWidth, height: photoCanvasHeight },
+              ]}
+            >
+              <Pressable
+                onPress={handlePhotoTap}
+                style={[
+                  styles.photoCanvas,
+                  { width: photoCanvasWidth, height: photoCanvasHeight },
+                ]}
               >
-                <ScrollView
-                  horizontal
-                  style={{ flex: 1 }}
-                  contentContainerStyle={{ flexGrow: 1 }}
-                >
-                  <Pressable
-                    onPress={handleTap}
+                <Image
+                  source={{ uri: currentPhoto }}
+                  style={{ width: "100%", height: "100%" }}
+                  resizeMode="contain"
+                />
+                {circleSelection && validCircle && (
+                  <View
+                    accessibilityLabel={t(
+                      "ballRegister.circle_accessibility"
+                    )}
                     style={[
-                      styles.photoZoom,
-                      { width: photoZoomWidth, height: photoZoomHeight },
+                      styles.ballCircle,
+                      {
+                        width: selectedRadius * 2 * photoScale,
+                        height: selectedRadius * 2 * photoScale,
+                        borderRadius: selectedRadius * photoScale,
+                        left:
+                          photoOffsetX +
+                          (circleSelection.x - selectedRadius) * photoScale,
+                        top:
+                          photoOffsetY +
+                          (circleSelection.y - selectedRadius) * photoScale,
+                      },
                     ]}
+                    {...circlePanResponder.panHandlers}
                   >
-                    <Image
-                      source={{ uri: currentPhoto }}
-                      style={{ width: "100%", height: "100%" }}
-                      resizeMode="contain"
-                    />
-                    {tapMarker && (
-                      <View
-                        pointerEvents="none"
-                        style={[
-                          styles.tapCross,
-                          {
-                            left: tapMarker.displayX - 23,
-                            top: tapMarker.displayY - 23,
-                          },
-                        ]}
-                      >
-                        <View style={styles.tapCrossH} />
-                        <View style={styles.tapCrossV} />
-                      </View>
-                    )}
-                    {tapMarker && validCircle && (
-                      <View
-                        pointerEvents="none"
-                        style={[
-                          styles.ballCircle,
-                          {
-                            width: selectedRadius * 2 * (
-                              Math.min(
-                                photoZoomWidth / Math.max(1, imgDims?.width ?? 1),
-                                photoZoomHeight / Math.max(1, imgDims?.height ?? 1)
-                              )
-                            ),
-                            height: selectedRadius * 2 * (
-                              Math.min(
-                                photoZoomWidth / Math.max(1, imgDims?.width ?? 1),
-                                photoZoomHeight / Math.max(1, imgDims?.height ?? 1)
-                              )
-                            ),
-                            borderRadius: selectedRadius * (
-                              Math.min(
-                                photoZoomWidth / Math.max(1, imgDims?.width ?? 1),
-                                photoZoomHeight / Math.max(1, imgDims?.height ?? 1)
-                              )
-                            ),
-                            left:
-                              tapMarker.displayX -
-                              selectedRadius *
-                                Math.min(
-                                  photoZoomWidth / Math.max(1, imgDims?.width ?? 1),
-                                  photoZoomHeight / Math.max(1, imgDims?.height ?? 1)
-                                ),
-                            top:
-                              tapMarker.displayY -
-                              selectedRadius *
-                                Math.min(
-                                  photoZoomWidth / Math.max(1, imgDims?.width ?? 1),
-                                  photoZoomHeight / Math.max(1, imgDims?.height ?? 1)
-                                ),
-                          },
-                        ]}
-                      />
-                    )}
-                    {detecting && (
-                      <View style={styles.detectOverlay}>
-                        <ActivityIndicator color="#4fc3f7" />
-                        <Text style={styles.detectTxt}>
-                          {t("ballRegister.building_histogram")}
-                        </Text>
-                      </View>
-                    )}
+                    <View pointerEvents="none" style={styles.circleCrossH} />
+                    <View pointerEvents="none" style={styles.circleCrossV} />
+                    <View pointerEvents="none" style={styles.resizeHandle}>
+                      <View style={styles.resizeHandleDot} />
+                    </View>
+                  </View>
+                )}
+                {detecting && (
+                  <View style={styles.detectOverlay}>
+                    <ActivityIndicator color="#4fc3f7" />
+                    <Text style={styles.detectTxt}>
+                      {t("ballRegister.building_histogram")}
+                    </Text>
+                  </View>
+                )}
+              </Pressable>
+            </View>
+
+            <View style={styles.moveControls}>
+              <Text style={styles.moveLabel}>
+                {t("ballRegister.circle_move")}
+              </Text>
+              <View style={styles.movePad}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("ballRegister.circle_up")}
+                  disabled={detecting}
+                  onPress={() =>
+                    nudgeCircle(0, -BALL_CIRCLE_NUDGE_DISPLAY_PX)
+                  }
+                  style={[styles.moveBtn, detecting && styles.controlDisabled]}
+                >
+                  <Text style={styles.moveBtnText}>↑</Text>
+                </Pressable>
+                <View style={styles.moveMiddleRow}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={t("ballRegister.circle_left")}
+                    disabled={detecting}
+                    onPress={() =>
+                      nudgeCircle(-BALL_CIRCLE_NUDGE_DISPLAY_PX, 0)
+                    }
+                    style={[styles.moveBtn, detecting && styles.controlDisabled]}
+                  >
+                    <Text style={styles.moveBtnText}>←</Text>
                   </Pressable>
-                </ScrollView>
-              </ScrollView>
+                  <View style={styles.movePadCenter}>
+                    <View style={styles.movePadDot} />
+                  </View>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={t("ballRegister.circle_right")}
+                    disabled={detecting}
+                    onPress={() =>
+                      nudgeCircle(BALL_CIRCLE_NUDGE_DISPLAY_PX, 0)
+                    }
+                    style={[styles.moveBtn, detecting && styles.controlDisabled]}
+                  >
+                    <Text style={styles.moveBtnText}>→</Text>
+                  </Pressable>
+                </View>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("ballRegister.circle_down")}
+                  disabled={detecting}
+                  onPress={() =>
+                    nudgeCircle(0, BALL_CIRCLE_NUDGE_DISPLAY_PX)
+                  }
+                  style={[styles.moveBtn, detecting && styles.controlDisabled]}
+                >
+                  <Text style={styles.moveBtnText}>↓</Text>
+                </Pressable>
+              </View>
+            </View>
+
+            <View style={styles.sizeControls}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("ballRegister.circle_smaller")}
+                disabled={detecting}
+                onPress={() => adjustCircleSize(-1)}
+                style={[styles.sizeBtn, detecting && styles.controlDisabled]}
+              >
+                <Text style={styles.sizeBtnText}>−</Text>
+              </Pressable>
+              <Text style={styles.sizeLabel}>
+                {t("ballRegister.circle_size")}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("ballRegister.circle_larger")}
+                disabled={detecting}
+                onPress={() => adjustCircleSize(1)}
+                style={[styles.sizeBtn, detecting && styles.controlDisabled]}
+              >
+                <Text style={styles.sizeBtnText}>+</Text>
+              </Pressable>
             </View>
 
             <Pressable
@@ -481,11 +625,7 @@ export default function BallRegisterScreen() {
                   (!validCircle || detecting) && styles.confirmTxtDisabled,
                 ]}
               >
-                {validCircle
-                  ? t("ballRegister.confirm_position")
-                  : tapMarker
-                    ? t("ballRegister.place_edge_next")
-                    : t("ballRegister.place_cursor_first")}
+                {t("ballRegister.confirm_position")}
               </Text>
             </Pressable>
 
@@ -535,7 +675,16 @@ export default function BallRegisterScreen() {
                     {t("ballRegister.ball_name", { color: t("ballRegister.color_" + ball.colorName) })}
                   </Text>
                   <Text style={styles.ballHue}>
-                    {t("ballRegister.peak_hue", { hue: ball.colorProfile.huePeak })}
+                    {t(
+                      ball.colorProfile.averageHue === undefined
+                        ? "ballRegister.peak_hue"
+                        : "ballRegister.average_hue",
+                      {
+                        hue:
+                          ball.colorProfile.averageHue ??
+                          ball.colorProfile.huePeak,
+                      }
+                    )}
                   </Text>
                 </View>
                 <Pressable onPress={retakePhoto}>
@@ -550,14 +699,23 @@ export default function BallRegisterScreen() {
                 onChangeText={updateDiameter}
                 placeholder={t("ballRegister.diameter_placeholder")}
                 keyboardType="decimal-pad"
+                maxLength={12}
                 placeholderTextColor="#5a7a9a"
               />
             </View>
 
-            <Pressable onPress={proceed} style={styles.nextBtn}>
-              <Text style={styles.nextTxt}>
-                {t("ballRegister.next_btn")}
-              </Text>
+            <Pressable
+              disabled={proceeding}
+              onPress={proceed}
+              style={[styles.nextBtn, proceeding && styles.nextBtnDisabled]}
+            >
+              {proceeding ? (
+                <ActivityIndicator color="#0a0e17" />
+              ) : (
+                <Text style={styles.nextTxt}>
+                  {t("ballRegister.next_btn")}
+                </Text>
+              )}
             </Pressable>
           </View>
         )}
@@ -653,43 +811,133 @@ const styles = StyleSheet.create({
     color: "#0a0e17",
   },
   photoWrap: {
-    height: 300,
     marginHorizontal: 16,
     borderRadius: 12,
     overflow: "hidden",
     backgroundColor: "#000",
     position: "relative",
   },
-  // 2x the visible viewport so the photo lands big enough for precise
-  // ball-center taps. Inner nested ScrollViews handle pan in both axes.
-  photoZoom: {
+  photoCanvas: {
     position: "relative",
   },
   photo: { width: "100%", height: "100%" },
-  tapCross: {
-    position: "absolute",
-    width: 46,
-    height: 46,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  tapCrossH: {
-    position: "absolute",
-    width: 46,
-    height: 3,
-    backgroundColor: "#ff4d57",
-  },
-  tapCrossV: {
-    position: "absolute",
-    width: 3,
-    height: 46,
-    backgroundColor: "#ff4d57",
-  },
   ballCircle: {
     position: "absolute",
     borderWidth: 3,
     borderColor: "#4fc3f7",
-    backgroundColor: "rgba(79, 195, 247, 0.08)",
+    backgroundColor: "rgba(79, 195, 247, 0.12)",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  circleCrossH: {
+    position: "absolute",
+    width: 24,
+    height: 2,
+    borderRadius: 1,
+    backgroundColor: "rgba(255,255,255,0.9)",
+  },
+  circleCrossV: {
+    position: "absolute",
+    width: 2,
+    height: 24,
+    borderRadius: 1,
+    backgroundColor: "rgba(255,255,255,0.9)",
+  },
+  resizeHandle: {
+    position: "absolute",
+    width: 40,
+    height: 40,
+    right: -9,
+    bottom: -9,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  resizeHandleDot: {
+    width: 18,
+    height: 18,
+    borderRadius: 9,
+    borderWidth: 3,
+    borderColor: "#fff",
+    backgroundColor: "#4fc3f7",
+  },
+  moveControls: {
+    marginTop: 10,
+    alignItems: "center",
+  },
+  moveLabel: {
+    color: "#9eb1c8",
+    fontSize: 13,
+    fontWeight: "600",
+    marginBottom: 6,
+  },
+  movePad: {
+    alignItems: "center",
+    gap: 4,
+  },
+  moveMiddleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+  },
+  moveBtn: {
+    width: 48,
+    height: 44,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "#4fc3f7",
+    backgroundColor: "#111e2e",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  moveBtnText: {
+    color: "#e8f0fe",
+    fontSize: 23,
+    lineHeight: 25,
+    fontWeight: "600",
+  },
+  movePadCenter: {
+    width: 48,
+    height: 44,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  movePadDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: "#4fc3f7",
+  },
+  controlDisabled: { opacity: 0.45 },
+  sizeControls: {
+    marginTop: 10,
+    marginHorizontal: 16,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 14,
+  },
+  sizeBtn: {
+    width: 48,
+    height: 44,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "#4fc3f7",
+    backgroundColor: "#111e2e",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  sizeBtnText: {
+    color: "#e8f0fe",
+    fontSize: 25,
+    lineHeight: 27,
+    fontWeight: "600",
+  },
+  sizeLabel: {
+    minWidth: 92,
+    color: "#9eb1c8",
+    fontSize: 13,
+    fontWeight: "600",
+    textAlign: "center",
   },
   detectOverlay: {
     position: "absolute",
@@ -799,6 +1047,9 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     padding: 16,
     alignItems: "center",
+    justifyContent: "center",
+    minHeight: 52,
   },
+  nextBtnDisabled: { opacity: 0.65 },
   nextTxt: { color: "#0a0e17", fontSize: 16, fontWeight: "700" },
 });
