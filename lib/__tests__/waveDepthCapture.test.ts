@@ -1,3 +1,5 @@
+import fs from "node:fs";
+
 describe("WaveDepthCaptureView availability", () => {
   afterEach(() => {
     jest.resetModules();
@@ -41,5 +43,17 @@ describe("WaveDepthCaptureView availability", () => {
     expect(requireNativeComponent).toHaveBeenCalledWith(
       "WaveDepthCaptureView"
     );
+  });
+
+  test("creates a unique native movie URL for every recording", () => {
+    const source = fs.readFileSync(
+      "ios/myapp/WaveDepthCaptureView.swift",
+      "utf8"
+    );
+
+    expect(source).toContain(
+      '.appendingPathComponent("WaveDepth-\\(UUID().uuidString).mov")'
+    );
+    expect(source).not.toContain('"WaveDepth-(UUID().uuidString).mov"');
   });
 });

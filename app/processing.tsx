@@ -14,15 +14,27 @@ import { fmtNum } from "../src/i18n/format";
 import { ColorProfile } from "../lib/ballDetector";
 import {
   VISION_ENGINE_HTML,
+  cancelVisionEngineWaiters,
   handleVisionMessage,
   detectBalls,
+  rejectPendingVisionRequests,
   resetTracking,
   seedTracking,
+  waitForReady,
 } from "../lib/visionEngine";
+import {
+  isOperationTimeoutError,
+  withTimeout,
+} from "../lib/asyncTimeout";
+import {
+  isVisionRequestTimeoutError,
+  shouldReapplyUserSeedAfterRecovery,
+} from "../lib/visionRequestBroker";
 import {
   bandPassSamples,
   estimateDiagnosticPeriodCandidates,
   estimateDominantPeriods,
+  fitSineAtFrequency,
   fitMultiSineAtFrequencies,
   medianSmoothSamplesByTime,
   assessTemporalCoverage,
@@ -39,13 +51,14 @@ import {
 } from "../lib/captureCalibration";
 import { filterCleanStationaryFrames } from "../lib/trackingQuality";
 import {
+  ballSpectrumAndStripPeriodAgree,
   BALL_STRIP_AGREEMENT_TOLERANCE,
   combinePeriodConfidence,
   MIN_COMPLETE_WAVE_CYCLES,
-  MIN_WATER_STRIP_CONFIDENCE,
   periodDifferenceRatio,
   selectJointCalculationPeriod,
   selectBestWaterStripFit,
+  selectRelaxedWaterStripFit,
   waterFitsSupportingSelection,
   WaterStripPeriodFit,
 } from "../lib/waterStripAnalysis";
@@ -70,7 +83,11 @@ import {
   readTimestampedVideoFrameBatch,
   startTimestampedVideoReader,
 } from "../lib/videoFrameReader";
-import { saveMeasurementResult } from "../lib/measurementResultStore";
+import {
+  attachReferenceComponentAmplitudes,
+  saveMeasurementResult,
+  type MeasurementQualityIssue,
+} from "../lib/measurementResultStore";
 import { applyZoomToFocalLength } from "../lib/zoomCalibration";
 import {
   deleteLocalFileQuietly,
@@ -96,9 +113,18 @@ const FPS = ANALYSIS_FRAME_RATE;
 const SEGMENT_SEC = MEASUREMENT_SEGMENT_SEC;
 const WAVE_MIN_PERIOD_SEC = 3;
 const WAVE_MAX_PERIOD_SEC = 10;
+const RELAXED_WAVE_MIN_PERIOD_SEC = 1.5;
+const RELAXED_WAVE_MAX_PERIOD_SEC = 15;
+const RELAXED_MIN_COMPLETE_WAVE_CYCLES = 0.75;
 const WAVE_PERIOD_STEP_SEC = 0.1;
 const MIN_REASONABLE_BALL_DIAMETER_PX = 3;
+const RELAXED_MIN_BALL_DIAMETER_PX = 2;
 const MAX_REASONABLE_BALL_DIAMETER_FRAME_RATIO = 0.35;
+const STRICT_MIN_TRACKING_CONFIDENCE = 0.2;
+const RELAXED_MIN_TRACKING_CONFIDENCE = 0.05;
+const RELAXED_MIN_TRACKING_COVERAGE = 0.08;
+const MIN_FIT_SAMPLES = 6;
+const RELAXED_SEGMENT_CYCLE_FRACTION = 0.5;
 const WAVE_FAST_FILTER_SIGMA_SEC = 0.45;
 const WAVE_FAST_FILTER_RADIUS_SEC = 1.35;
 const WAVE_SLOW_DRIFT_SIGMA_SEC = 2;
@@ -107,6 +133,11 @@ const WATER_STRIP_MIN_SAMPLES = samplesForDuration(
   WATER_STRIP_MIN_DURATION_SEC,
   FPS
 );
+const THUMBNAIL_EXTRACTION_TIMEOUT_MS = 15000;
+const VISION_RELOAD_TIMEOUT_MS = 10000;
+const MAX_VISION_RECOVERY_ATTEMPTS = 2;
+const MAX_CONSECUTIVE_FRAME_ERRORS = 3;
+const MAX_PENDING_FRAME_DELETIONS = 6;
 
 type BallInfo = {
   id: number;
@@ -160,6 +191,19 @@ type BallSeed = {
   thumbnailUri?: string;
 };
 
+type ProcessingActivityStage =
+  | "waiting-frame"
+  | "analyzing-frame"
+  | "recovering-engine"
+  | "finalizing";
+
+type ProcessingActivity = {
+  stage: ProcessingActivityStage;
+  currentFrame: number;
+  totalFrames?: number;
+  startedAtMs: number;
+};
+
 export default function ProcessingScreen() {
   const router = useRouter();
   const params = useLocalSearchParams();
@@ -169,6 +213,11 @@ export default function ProcessingScreen() {
   const cancelledRef = useRef(false);
   const resultsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const ownedTempUrisRef = useRef(new Set<string>());
+  const visionReadyRef = useRef(false);
+  const visionFailureReasonRef = useRef<string | undefined>(undefined);
+  const visionTerminationCountRef = useRef(0);
+  const initialVisionReloadCountRef = useRef(0);
+  const activityRef = useRef<ProcessingActivity | null>(null);
 
   const videoUri = params.videoUri as string;
   const motionUriParam =
@@ -199,12 +248,57 @@ export default function ProcessingScreen() {
   const [extractedFrameCount, setExtractedFrameCount] = useState(0);
   const [tracking, setTracking] = useState<TrackingData | null>(null);
   const [resultSummary, setResultSummary] = useState("");
+  const [activitySnapshot, setActivitySnapshot] = useState<
+    (ProcessingActivity & { elapsedSec: number }) | null
+  >(null);
+
+  function setProcessingActivity(
+    stage: ProcessingActivityStage,
+    currentFrame: number,
+    totalFrames?: number
+  ) {
+    const previous = activityRef.current;
+    activityRef.current = {
+      stage,
+      currentFrame,
+      totalFrames,
+      startedAtMs:
+        previous?.stage === stage &&
+        previous.currentFrame === currentFrame &&
+        previous.totalFrames === totalFrames
+          ? previous.startedAtMs
+          : Date.now(),
+    };
+  }
+
+  function clearProcessingActivity() {
+    activityRef.current = null;
+    setActivitySnapshot(null);
+  }
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const activity = activityRef.current;
+      if (!activity || cancelledRef.current) return;
+      setActivitySnapshot({
+        ...activity,
+        elapsedSec: Math.max(
+          0,
+          Math.floor((Date.now() - activity.startedAtMs) / 1000)
+        ),
+      });
+    }, 1000);
+    return () => clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     cancelledRef.current = false;
     const ownedTempUris = ownedTempUrisRef.current;
     return () => {
       cancelledRef.current = true;
+      visionReadyRef.current = false;
+      activityRef.current = null;
+      cancelVisionEngineWaiters(new Error("Processing screen closed"));
       if (resultsTimerRef.current !== null) {
         clearTimeout(resultsTimerRef.current);
         resultsTimerRef.current = null;
@@ -225,6 +319,10 @@ export default function ProcessingScreen() {
 
     try {
       const msg = JSON.parse(event.nativeEvent.data);
+      if (msg.type === "ready") {
+        visionReadyRef.current = true;
+        visionFailureReasonRef.current = undefined;
+      }
       if (
         msg.type === "ready" &&
         !pipelineStartedRef.current &&
@@ -236,6 +334,25 @@ export default function ProcessingScreen() {
     } catch {}
   }
 
+  function markVisionUnavailable(reason: string, terminated: boolean) {
+    if (cancelledRef.current) return;
+    visionReadyRef.current = false;
+    visionFailureReasonRef.current = reason;
+    if (terminated) visionTerminationCountRef.current++;
+    cancelVisionEngineWaiters(new Error(reason));
+
+    if (!pipelineStartedRef.current) {
+      if (initialVisionReloadCountRef.current < 1 && webviewRef.current) {
+        initialVisionReloadCountRef.current++;
+        setStatus(t("processing.recovering_vision_engine"));
+        webviewRef.current.reload();
+      } else {
+        setPhase("error");
+        setStatus(t("processing.error_prefix", { reason }));
+      }
+    }
+  }
+
   async function runPipeline() {
     let nativeReaderSessionId: string | undefined;
     try {
@@ -245,6 +362,11 @@ export default function ProcessingScreen() {
         setStatus(t("processing.no_registered_ball"));
         return;
       }
+      const qualityIssues: MeasurementQualityIssue[] = [];
+      const addQualityIssue = (issue: MeasurementQualityIssue) => {
+        if (!qualityIssues.includes(issue)) qualityIssues.push(issue);
+      };
+      const processingStartedAtMs = Date.now();
       const ballColor = t("ballRegister.color_" + ball.colorName);
       // Native captures store per-frame intrinsics and Core Motion gravity on
       // the same host clock as the movie. Older array-only motion files remain
@@ -403,13 +525,22 @@ export default function ProcessingScreen() {
         Number.isFinite(recordingZoomFactorRaw) && recordingZoomFactorRaw >= 1
           ? Math.min(2, recordingZoomFactorRaw)
           : 1;
+      const hasKnownVideoDuration =
+        isFinite(analyzedVideoDurationMs) && analyzedVideoDurationMs > 0;
       const effectiveMaxFrames =
-        isFinite(analyzedVideoDurationMs) && analyzedVideoDurationMs > 0
+        hasKnownVideoDuration
           ? Math.min(
               MAX_FRAMES,
               Math.ceil(analyzedVideoDurationMs / FRAME_INTERVAL_MS)
             )
           : MAX_FRAMES;
+      // Do not present MAX_FRAMES as the video's real length when capture
+      // metadata is absent. It remains only the safety cap for progress math;
+      // the heartbeat gains an exact total from the native reader or once
+      // extraction finishes.
+      let expectedFrameCount: number | undefined = hasKnownVideoDuration
+        ? effectiveMaxFrames
+        : undefined;
 
       let imageWidth = 0;
       let imageHeight = 0;
@@ -426,6 +557,12 @@ export default function ProcessingScreen() {
       let frameTimestampSource: "native" | "synthetic" = "synthetic";
       let focalThumbnailUri: string | undefined;
       let extractionDone = false;
+      let stopExtraction = false;
+      let extractionFailure: string | undefined;
+      let extractionTimeoutCount = 0;
+      let extractionBatchCount = 0;
+      let extractionBatchTotalMs = 0;
+      let extractionBatchMaxMs = 0;
 
       // Single-shot waiters notified after every batch (or at end).
       let frameWaiters: (() => void)[] = [];
@@ -453,24 +590,41 @@ export default function ProcessingScreen() {
               );
               nativeReaderSessionId = info.sessionId;
               analyzedVideoDurationMs = info.durationMs;
+              expectedFrameCount = Math.min(
+                MAX_FRAMES,
+                Math.max(1, Math.ceil(info.durationMs / FRAME_INTERVAL_MS))
+              );
               sourceFrameRate = info.sourceFrameRate || FPS;
               imageWidth = info.width;
               imageHeight = info.height;
               frameTimestampSource = "native";
 
               let done = false;
-              while (!done && !cancelledRef.current) {
+              while (!done && !cancelledRef.current && !stopExtraction) {
                 while (
                   extracted.length - trackedCount > MAX_LOOKAHEAD &&
-                  !cancelledRef.current
+                  !cancelledRef.current &&
+                  !stopExtraction
                 ) {
                   await new Promise((resolve) => setTimeout(resolve, 50));
                 }
-                if (cancelledRef.current) break;
-                const batch = await readTimestampedVideoFrameBatch(
-                  info.sessionId,
-                  8
-                );
+                if (cancelledRef.current || stopExtraction) break;
+                const batchStartedAt = Date.now();
+                let batch;
+                try {
+                  batch = await readTimestampedVideoFrameBatch(
+                    info.sessionId,
+                    8
+                  );
+                } finally {
+                  const batchMs = Date.now() - batchStartedAt;
+                  extractionBatchCount++;
+                  extractionBatchTotalMs += batchMs;
+                  extractionBatchMaxMs = Math.max(
+                    extractionBatchMaxMs,
+                    batchMs
+                  );
+                }
                 for (const frame of batch.frames) {
                   ownedTempUrisRef.current.add(frame.uri);
                   focalThumbnailUri ??= frame.uri;
@@ -488,7 +642,18 @@ export default function ProcessingScreen() {
               // A missing method means this JavaScript bundle is running in an
               // older dev client. Only fall back before native decoding began;
               // mixing two timestamp sources in one measurement is forbidden.
-              if (nativeReaderSessionId || extracted.length > 0) throw error;
+              if (
+                nativeReaderSessionId ||
+                extracted.length > 0 ||
+                isOperationTimeoutError(error)
+              ) {
+                extractionFailure =
+                  error instanceof Error ? error.message : "Native frame read failed";
+                if (isOperationTimeoutError(error)) extractionTimeoutCount++;
+                addQualityIssue("frame-extraction-interrupted");
+                stopExtraction = true;
+                return;
+              }
             }
           }
 
@@ -497,16 +662,20 @@ export default function ProcessingScreen() {
           let stop = false;
           for (
             let base = 0;
-            base < effectiveMaxFrames && !stop && !cancelledRef.current;
+            base < effectiveMaxFrames &&
+            !stop &&
+            !cancelledRef.current &&
+            !stopExtraction;
             base += CONCURRENCY
           ) {
             while (
               extracted.length - trackedCount > MAX_LOOKAHEAD &&
-              !cancelledRef.current
+              !cancelledRef.current &&
+              !stopExtraction
             ) {
               await new Promise((resolve) => setTimeout(resolve, 50));
             }
-            if (cancelledRef.current) break;
+            if (cancelledRef.current || stopExtraction) break;
             const indices: number[] = [];
             for (
               let k = 0;
@@ -515,18 +684,28 @@ export default function ProcessingScreen() {
             ) {
               indices.push(base + k);
             }
+            const batchStartedAt = Date.now();
             const results = await Promise.all(
               indices.map(async (idx) => {
                 try {
-                  return await VideoThumbnails.getThumbnailAsync(videoUri, {
-                    time: idx * FRAME_INTERVAL_MS,
-                    quality: 0.9,
-                  });
-                } catch {
+                  return await withTimeout(
+                    VideoThumbnails.getThumbnailAsync(videoUri, {
+                      time: idx * FRAME_INTERVAL_MS,
+                      quality: 0.9,
+                    }),
+                    THUMBNAIL_EXTRACTION_TIMEOUT_MS,
+                    "Video thumbnail extraction"
+                  );
+                } catch (error) {
+                  if (isOperationTimeoutError(error)) extractionTimeoutCount++;
                   return null;
                 }
               })
             );
+            const batchMs = Date.now() - batchStartedAt;
+            extractionBatchCount++;
+            extractionBatchTotalMs += batchMs;
+            extractionBatchMaxMs = Math.max(extractionBatchMaxMs, batchMs);
             for (let i = 0; i < results.length; i++) {
               const result = results[i];
               const originalIdx = indices[i];
@@ -545,8 +724,10 @@ export default function ProcessingScreen() {
                 }
               } else {
                 consecutiveFails++;
-                if (consecutiveFails >= 3 && extracted.length > 0) {
+                if (consecutiveFails >= 3) {
                   stop = true;
+                  extractionFailure = "Three consecutive frame reads failed";
+                  addQualityIssue("frame-extraction-interrupted");
                 }
               }
             }
@@ -577,144 +758,413 @@ export default function ProcessingScreen() {
       const ballProfiles = [{ id: ball.id, profile: ball.colorProfile }];
       const waterStripSamples: WaterStripSample[] = [];
       const seedTimeSec = Math.max(0, (ballSeed?.timeMs ?? 0) / 1000);
+      const pendingFrameDeletions = new Set<Promise<void>>();
+      let frameCleanupCount = 0;
+      let frameCleanupTotalMs = 0;
+      let frameCleanupMaxMs = 0;
+      let trackingStartedAtMs = 0;
+      let trackingEndedAtMs = 0;
+      let analyzedFrameTimingCount = 0;
+      let frameAnalysisTotalMs = 0;
+      let frameAnalysisMaxMs = 0;
+      let frameBase64TotalMs = 0;
+      let frameBase64MaxMs = 0;
+      let visionComputeTotalMs = 0;
+      let visionComputeMaxMs = 0;
+      let frameReadTimeoutCount = 0;
+      let visionTimeoutCount = 0;
+      let visionRecoveryAttemptCount = 0;
+      let visionRecoveryCount = 0;
+      let frameAnalysisInterruptedAt: number | undefined;
+
+      const queueFrameDeletion = async (uri: string) => {
+        const startedAt = Date.now();
+        let task!: Promise<void>;
+        task = deleteLocalFileQuietly(uri).finally(() => {
+          const durationMs = Date.now() - startedAt;
+          frameCleanupCount++;
+          frameCleanupTotalMs += durationMs;
+          frameCleanupMaxMs = Math.max(frameCleanupMaxMs, durationMs);
+          ownedTempUrisRef.current.delete(uri);
+          pendingFrameDeletions.delete(task);
+        });
+        pendingFrameDeletions.add(task);
+        if (pendingFrameDeletions.size >= MAX_PENDING_FRAME_DELETIONS) {
+          await Promise.race(pendingFrameDeletions);
+        }
+      };
+
+      const flushFrameDeletions = async () => {
+        while (pendingFrameDeletions.size > 0) {
+          await Promise.all(Array.from(pendingFrameDeletions));
+        }
+      };
 
       const runTracker = async () => {
-        // Reset motion prediction before the first frame.
-        await resetTracking(webviewRef);
+        trackingStartedAtMs = Date.now();
         let seedApplied = false;
+        let hasPostSeedDetection = false;
         let f = 0;
-        while (!cancelledRef.current) {
+        let consecutiveFrameErrors = 0;
+
+        const seedUserSelection = async (
+          actualFrameIndex: number,
+          timeSec: number
+        ) => {
+          if (
+            !ballSeed ||
+            imageWidth <= 0 ||
+            imageHeight <= 0
+          ) {
+            return;
+          }
+          // Frames before the selected seed time may have produced an
+          // unassisted track. Reset prediction here so the user's chosen
+          // position is authoritative for the remainder of the video.
+          await resetTracking(webviewRef);
+          const seedX =
+            ballSeed.x * (imageWidth / Math.max(1, ballSeed.frameWidth));
+          const seedY =
+            ballSeed.y * (imageHeight / Math.max(1, ballSeed.frameHeight));
+          const seedScale = imageWidth / Math.max(1, ballSeed.frameWidth);
+          const seedDiameter =
+            Number.isFinite(ballSeed.pixelDiameter) && ballSeed.pixelDiameter! > 0
+              ? Math.max(3, ballSeed.pixelDiameter! * seedScale)
+              : Math.max(8, Math.min(imageWidth, imageHeight) / 40);
+          await seedTracking(
+            webviewRef,
+            ballSeed.id,
+            seedX,
+            seedY,
+            seedDiameter,
+            actualFrameIndex,
+            timeSec
+          );
+          seedApplied = true;
+        };
+
+        const applyUserSeed = async (
+          actualFrameIndex: number,
+          timeSec: number
+        ) => {
+          if (seedApplied || !ballSeed || timeSec < seedTimeSec) return;
+          await seedUserSelection(actualFrameIndex, timeSec);
+        };
+
+        const reseedLastDetection = async () => {
+          await resetTracking(webviewRef);
+          const lastDetection = tracking.frames[tracking.frames.length - 1];
+          if (!lastDetection) return;
+          await seedTracking(
+            webviewRef,
+            ball.id,
+            lastDetection.x,
+            lastDetection.y,
+            lastDetection.pixelDiameter,
+            lastDetection.frameIndex,
+            lastDetection.timeSec
+          );
+        };
+
+        const recoverVisionEngine = async (
+          currentFrame: number,
+          totalFrames?: number,
+          recoveryFrame?: { actualFrameIndex: number; timeSec: number }
+        ): Promise<boolean> => {
           while (
-            f >= extracted.length &&
-            !extractionDone &&
+            visionRecoveryAttemptCount < MAX_VISION_RECOVERY_ATTEMPTS &&
             !cancelledRef.current
           ) {
-            await waitForFrameUpdate();
-          }
-          if (cancelledRef.current) break;
-          if (f >= extracted.length) break;
+            visionRecoveryAttemptCount++;
+            setProcessingActivity(
+              "recovering-engine",
+              currentFrame,
+              totalFrames
+            );
+            visionReadyRef.current = false;
+            rejectPendingVisionRequests(
+              new Error("Vision engine is restarting")
+            );
+            const target = webviewRef.current;
+            if (!target) {
+              visionFailureReasonRef.current = "Vision engine is unavailable";
+              continue;
+            }
 
-          const {
-            uri,
-            frameIndex: actualFrameIndex,
-            timeSec,
-          } = extracted[f];
+            const readyPromise = waitForReady(VISION_RELOAD_TIMEOUT_MS);
+            try {
+              target.reload();
+              await readyPromise;
+              if (cancelledRef.current) return false;
+              if (
+                ballSeed &&
+                recoveryFrame &&
+                shouldReapplyUserSeedAfterRecovery({
+                  seedApplied,
+                  hasPostSeedDetection,
+                  recoveryTimeSec: recoveryFrame.timeSec,
+                  seedTimeSec,
+                })
+              ) {
+                await seedUserSelection(
+                  recoveryFrame.actualFrameIndex,
+                  recoveryFrame.timeSec
+                );
+              } else {
+                await reseedLastDetection();
+              }
+              visionReadyRef.current = true;
+              visionFailureReasonRef.current = undefined;
+              visionRecoveryCount++;
+              addQualityIssue("vision-engine-recovered");
+              return true;
+            } catch (error) {
+              visionReadyRef.current = false;
+              visionFailureReasonRef.current =
+                error instanceof Error ? error.message : "Vision recovery failed";
+              cancelVisionEngineWaiters(
+                error instanceof Error ? error : new Error("Vision recovery failed")
+              );
+            }
+          }
+          return false;
+        };
+
+        const currentActivityTotal = () =>
+          extractionDone
+            ? Math.max(extracted.length, 1)
+            : expectedFrameCount;
+        const currentProgressDenominator = () =>
+          extractionDone
+            ? Math.max(extracted.length, 1)
+            : Math.max(expectedFrameCount ?? effectiveMaxFrames, extracted.length, 1);
+
+        try {
+          if (visionReadyRef.current) {
+            try {
+              await resetTracking(webviewRef);
+            } catch (error) {
+              visionReadyRef.current = false;
+              visionFailureReasonRef.current =
+                error instanceof Error ? error.message : "Vision reset failed";
+            }
+          }
           if (
-            !seedApplied &&
-            ballSeed &&
-            timeSec >= seedTimeSec &&
-            imageWidth > 0 &&
-            imageHeight > 0
+            !visionReadyRef.current &&
+            !(await recoverVisionEngine(1, currentActivityTotal()))
           ) {
-            // Frames before the selected seed time may have produced an
-            // unassisted track. Reset prediction here so the user's chosen
-            // position is authoritative for the remainder of the video.
-            await resetTracking(webviewRef);
-            const seedX =
-              ballSeed.x * (imageWidth / Math.max(1, ballSeed.frameWidth));
-            const seedY =
-              ballSeed.y * (imageHeight / Math.max(1, ballSeed.frameHeight));
-            const seedScale = imageWidth / Math.max(1, ballSeed.frameWidth);
-            const seedDiameter =
-              Number.isFinite(ballSeed.pixelDiameter) &&
-              ballSeed.pixelDiameter! > 0
-                ? Math.max(3, ballSeed.pixelDiameter! * seedScale)
-                : Math.max(8, Math.min(imageWidth, imageHeight) / 40);
-            await seedTracking(
-              webviewRef,
-              ballSeed.id,
-              seedX,
-              seedY,
-              seedDiameter,
-              actualFrameIndex,
-              timeSec
-            );
-            seedApplied = true;
+            frameAnalysisInterruptedAt = 0;
+            addQualityIssue("frame-analysis-interrupted");
+            stopExtraction = true;
+            notifyFrames();
+            return;
           }
-          try {
-            const detectionPayload = await detectBalls(
-              webviewRef,
-              uri,
-              ballProfiles,
-              actualFrameIndex,
-              timeSec
-            );
+
+          while (!cancelledRef.current) {
+            while (
+              f >= extracted.length &&
+              !extractionDone &&
+              !cancelledRef.current
+            ) {
+              setProcessingActivity(
+                "waiting-frame",
+                f + 1,
+                currentActivityTotal()
+              );
+              await waitForFrameUpdate();
+            }
             if (cancelledRef.current) break;
-            for (const strip of detectionPayload.stripSignals) {
-              if (strip.ballId !== ball.id) continue;
-              for (const sample of strip.samples) {
-                waterStripSamples.push({
-                  frameIndex: actualFrameIndex,
-                  timeSec,
-                  regionId: sample.regionId,
-                  angleDeg: sample.angleDeg,
-                  brightness: sample.brightness,
-                  rawBrightness: sample.rawBrightness,
-                  globalBrightness: sample.globalBrightness,
-                  edgeEnergy: sample.edgeEnergy,
-                  contrast: sample.contrast,
-                  usableFraction: sample.usableFraction,
-                  registrationX: sample.registrationX,
-                  registrationY: sample.registrationY,
-                  registrationConfidence: sample.registrationConfidence,
-                  tetherMaskedFraction: sample.tetherMaskedFraction,
-                  staticMaskedFraction: sample.staticMaskedFraction,
-                });
+            if (f >= extracted.length) break;
+
+            const {
+              uri,
+              frameIndex: actualFrameIndex,
+              timeSec,
+            } = extracted[f];
+            let detectionPayload:
+              | Awaited<ReturnType<typeof detectBalls>>
+              | undefined;
+            let frameError: unknown;
+
+            try {
+              for (let attempt = 0; attempt < 2 && !detectionPayload; attempt++) {
+                if (
+                  !visionReadyRef.current &&
+                  !(await recoverVisionEngine(
+                    f + 1,
+                    currentActivityTotal(),
+                    { actualFrameIndex, timeSec }
+                  ))
+                ) {
+                  frameError = new Error(
+                    visionFailureReasonRef.current ?? "Vision recovery failed"
+                  );
+                  break;
+                }
+
+                try {
+                  await applyUserSeed(actualFrameIndex, timeSec);
+                  setProcessingActivity(
+                    "analyzing-frame",
+                    f + 1,
+                    currentActivityTotal()
+                  );
+                  detectionPayload = await detectBalls(
+                    webviewRef,
+                    uri,
+                    ballProfiles,
+                    actualFrameIndex,
+                    timeSec
+                  );
+                } catch (error) {
+                  frameError = error;
+                  if (isOperationTimeoutError(error)) {
+                    frameReadTimeoutCount++;
+                    break;
+                  }
+                  const shouldRecover =
+                    isVisionRequestTimeoutError(error) ||
+                    !visionReadyRef.current ||
+                    (error instanceof Error &&
+                      error.message.startsWith("Vision engine"));
+                  if (!shouldRecover) break;
+                  if (isVisionRequestTimeoutError(error)) visionTimeoutCount++;
+                  visionReadyRef.current = false;
+                  visionFailureReasonRef.current =
+                    error instanceof Error ? error.message : "Vision request failed";
+                  if (
+                    !(await recoverVisionEngine(
+                      f + 1,
+                      currentActivityTotal(),
+                      { actualFrameIndex, timeSec }
+                    ))
+                  ) {
+                    break;
+                  }
+                }
+              }
+
+              if (detectionPayload) {
+                consecutiveFrameErrors = 0;
+                analyzedFrameTimingCount++;
+                frameAnalysisTotalMs += detectionPayload.timing.totalMs;
+                frameAnalysisMaxMs = Math.max(
+                  frameAnalysisMaxMs,
+                  detectionPayload.timing.totalMs
+                );
+                frameBase64TotalMs += detectionPayload.timing.base64ReadMs;
+                frameBase64MaxMs = Math.max(
+                  frameBase64MaxMs,
+                  detectionPayload.timing.base64ReadMs
+                );
+                visionComputeTotalMs += detectionPayload.timing.visionMs;
+                visionComputeMaxMs = Math.max(
+                  visionComputeMaxMs,
+                  detectionPayload.timing.visionMs
+                );
+
+                for (const strip of detectionPayload.stripSignals) {
+                  if (strip.ballId !== ball.id) continue;
+                  for (const sample of strip.samples) {
+                    waterStripSamples.push({
+                      frameIndex: actualFrameIndex,
+                      timeSec,
+                      regionId: sample.regionId,
+                      angleDeg: sample.angleDeg,
+                      brightness: sample.brightness,
+                      rawBrightness: sample.rawBrightness,
+                      globalBrightness: sample.globalBrightness,
+                      edgeEnergy: sample.edgeEnergy,
+                      contrast: sample.contrast,
+                      usableFraction: sample.usableFraction,
+                      registrationX: sample.registrationX,
+                      registrationY: sample.registrationY,
+                      registrationConfidence: sample.registrationConfidence,
+                      tetherMaskedFraction: sample.tetherMaskedFraction,
+                      staticMaskedFraction: sample.staticMaskedFraction,
+                    });
+                  }
+                }
+                for (const result of detectionPayload.results) {
+                  if (result.detection) {
+                    if (seedApplied && timeSec >= seedTimeSec) {
+                      hasPostSeedDetection = true;
+                    }
+                    tracking.frames.push({
+                      frameIndex: actualFrameIndex,
+                      timeSec,
+                      x: result.detection.x,
+                      y: result.detection.y,
+                      pixelDiameter: result.detection.pixelDiameter,
+                      confidence: result.detection.confidence,
+                      localizationUncertaintyPx:
+                        result.detection.localizationUncertaintyPx,
+                      radiusUncertaintyPx:
+                        result.detection.radiusUncertaintyPx,
+                      circularity: result.detection.circularity,
+                      circleResidualPx: result.detection.circleResidualPx,
+                    });
+                  }
+                }
+              } else {
+                consecutiveFrameErrors++;
+                console.log(
+                  "Frame " + f + " error:",
+                  frameError instanceof Error ? frameError.message : frameError
+                );
+              }
+            } finally {
+              if (uri !== focalThumbnailUri) {
+                await queueFrameDeletion(uri);
               }
             }
-            for (const r of detectionPayload.results) {
-              if (r.detection) {
-                tracking.frames.push({
-                  frameIndex: actualFrameIndex,
-                  timeSec,
-                  x: r.detection.x,
-                  y: r.detection.y,
-                  pixelDiameter: r.detection.pixelDiameter,
-                  confidence: r.detection.confidence,
-                  localizationUncertaintyPx:
-                    r.detection.localizationUncertaintyPx,
-                  radiusUncertaintyPx: r.detection.radiusUncertaintyPx,
-                  circularity: r.detection.circularity,
-                  circleResidualPx: r.detection.circleResidualPx,
-                });
-              }
+
+            if (
+              !detectionPayload &&
+              (consecutiveFrameErrors >= MAX_CONSECUTIVE_FRAME_ERRORS ||
+                !visionReadyRef.current)
+            ) {
+              frameAnalysisInterruptedAt = actualFrameIndex;
+              addQualityIssue("frame-analysis-interrupted");
+              stopExtraction = true;
+              notifyFrames();
+              break;
             }
-          } catch (e) {
-            console.log(
-              "Frame " + f + " error:",
-              e instanceof Error ? e.message : e
-            );
-          } finally {
-            if (uri !== focalThumbnailUri) {
-              ownedTempUrisRef.current.delete(uri);
-              await deleteLocalFileQuietly(uri);
+
+            f++;
+            trackedCount = f;
+
+            // Re-render only every five completed frames. The separate
+            // activity heartbeat continues once per second while one frame is
+            // slow, so a live operation never looks indistinguishable from a
+            // frozen screen.
+            if (f % 5 === 0 && !cancelledRef.current) {
+              const denom = currentProgressDenominator();
+              setProgress(20 + Math.min(60, (f / denom) * 60));
+              setStatus(
+                extractionDone
+                  ? t("processing.tracking_progress", {
+                      current: f,
+                      total: extracted.length,
+                    })
+                  : t("processing.tracking_progress_unknown", { current: f })
+              );
             }
           }
-
-          f++;
-          trackedCount = f;
-
-          // Throttle UI updates — re-rendering on every frame dominates
-          // when detection is fast.
-          if (f % 5 === 0 && !cancelledRef.current) {
-            const denom = extractionDone
-              ? Math.max(extracted.length, 1)
-              : Math.max(extracted.length, MAX_FRAMES * 0.2);
-            setProgress(20 + Math.min(60, (f / denom) * 60));
-            setStatus(
-              extractionDone
-                ? t("processing.tracking_progress", {
-                    current: f,
-                    total: extracted.length,
-                  })
-                : t("processing.tracking_progress_unknown", { current: f })
-            );
-          }
+        } finally {
+          trackingEndedAtMs = Date.now();
+          await flushFrameDeletions();
         }
       };
 
       await Promise.all([runExtractor(), runTracker()]);
       if (cancelledRef.current) return;
+      setProgress(80);
+      setProcessingActivity(
+        "finalizing",
+        Math.max(1, trackedCount),
+        Math.max(1, extracted.length)
+      );
 
       const detectedFrames = tracking.frames.length;
       const averageTrackingConfidence =
@@ -741,11 +1191,172 @@ export default function ProcessingScreen() {
       }
       const analysisDetectedFrames = tracking.frames.length;
 
+      const commonDiagnosticDebug = (
+        extra: Record<string, unknown> = {}
+      ): Record<string, unknown> => ({
+        processingDurationSec:
+          Math.round(((Date.now() - processingStartedAtMs) / 1000) * 10) / 10,
+        trackingDurationSec:
+          trackingStartedAtMs > 0 && trackingEndedAtMs >= trackingStartedAtMs
+            ? Math.round(
+                ((trackingEndedAtMs - trackingStartedAtMs) / 1000) * 10
+              ) / 10
+            : undefined,
+        averageFrameAnalysisMs:
+          analyzedFrameTimingCount > 0
+            ? Math.round(frameAnalysisTotalMs / analyzedFrameTimingCount)
+            : undefined,
+        maximumFrameAnalysisMs:
+          analyzedFrameTimingCount > 0
+            ? Math.round(frameAnalysisMaxMs)
+            : undefined,
+        averageFrameReadMs:
+          analyzedFrameTimingCount > 0
+            ? Math.round(frameBase64TotalMs / analyzedFrameTimingCount)
+            : undefined,
+        maximumFrameReadMs:
+          analyzedFrameTimingCount > 0
+            ? Math.round(frameBase64MaxMs)
+            : undefined,
+        averageVisionComputeMs:
+          analyzedFrameTimingCount > 0
+            ? Math.round(visionComputeTotalMs / analyzedFrameTimingCount)
+            : undefined,
+        maximumVisionComputeMs:
+          analyzedFrameTimingCount > 0
+            ? Math.round(visionComputeMaxMs)
+            : undefined,
+        averageExtractionBatchMs:
+          extractionBatchCount > 0
+            ? Math.round(extractionBatchTotalMs / extractionBatchCount)
+            : undefined,
+        maximumExtractionBatchMs:
+          extractionBatchCount > 0
+            ? Math.round(extractionBatchMaxMs)
+            : undefined,
+        averageFrameCleanupMs:
+          frameCleanupCount > 0
+            ? Math.round(frameCleanupTotalMs / frameCleanupCount)
+            : undefined,
+        maximumFrameCleanupMs:
+          frameCleanupCount > 0 ? Math.round(frameCleanupMaxMs) : undefined,
+        frameReadTimeoutCount,
+        visionTimeoutCount,
+        extractionTimeoutCount,
+        visionRecoveryAttemptCount,
+        visionRecoveryCount,
+        visionTerminationCount: visionTerminationCountRef.current,
+        frameAnalysisInterruptedAt,
+        extractionFailure,
+        ...(isFinite(analyzedVideoDurationMs) && analyzedVideoDurationMs > 0
+          ? {
+              recordingDurationSec:
+                Math.round((analyzedVideoDurationMs / 1000) * 10) / 10,
+            }
+          : {}),
+        frameRate: FPS,
+        sourceFrameRate: Math.round(sourceFrameRate * 100) / 100,
+        frameTimestampSource,
+        segmentDurationSec: SEGMENT_SEC,
+        extractedFrames: extracted.length,
+        detectedFrames,
+        usedFrames: tracking.frames.length,
+        missingFrames: Math.max(0, extracted.length - detectedFrames),
+        trackingCoverage:
+          extracted.length > 0
+            ? Math.round((detectedFrames / extracted.length) * 1000) / 1000
+            : 0,
+        averageTrackingConfidence:
+          Math.round(averageTrackingConfidence * 1000) / 1000,
+        physicalBallDiameter: ball.diameter,
+        seedDiameterPx:
+          Number.isFinite(ballSeed?.pixelDiameter) && ballSeed!.pixelDiameter! > 0
+            ? Math.round(ballSeed!.pixelDiameter! * 10) / 10
+            : undefined,
+        focalPx: Math.round(focalPx),
+        focalYPx: Math.round(focalYPx),
+        principalPointX: Math.round(cx * 10) / 10,
+        principalPointY: Math.round(cy * 10) / 10,
+        focalSource: focalSourceLabel,
+        focalSourceCode,
+        intrinsicSampleCount:
+          captureSidecar.calibration.length > 0
+            ? captureSidecar.calibration.length
+            : undefined,
+        distortionCorrected:
+          captureSidecar.distortionCorrected ??
+          cameraMetadata?.distortionCorrected,
+        sensorTimingSource:
+          captureSidecar.timingSource ?? cameraMetadata?.sensorTimingSource,
+        captureLens: cameraMetadata?.lensName,
+        captureLensType: cameraMetadata?.lensType,
+        captureFrameRate: cameraMetadata?.frameRate,
+        focusLocked: cameraMetadata?.focusLocked,
+        exposureLocked: cameraMetadata?.exposureLocked,
+        whiteBalanceLocked: cameraMetadata?.whiteBalanceLocked,
+        sensorSamples:
+          captureSidecar.motion.length > 0
+            ? captureSidecar.motion.length
+            : motionRaw.length,
+        recordingZoomFactor:
+          Math.round(recordingZoomFactor * 100) / 100,
+        geometryModel: "sphere-3d-per-frame",
+        kh: Z_S,
+        imageWidth,
+        imageHeight,
+        trackPath: tracking.frames
+          .filter(
+            (_, idx) =>
+              idx %
+                Math.max(1, Math.floor(tracking.frames.length / 180)) ===
+              0
+          )
+          .map((frame) => ({
+            x: Math.round(frame.x * 10) / 10,
+            y: Math.round(frame.y * 10) / 10,
+            d: Math.round(frame.pixelDiameter * 10) / 10,
+            c: Math.round(frame.confidence * 100) / 100,
+            f: frame.frameIndex,
+          })),
+        ...extra,
+      });
+
+      const finishDiagnosticOnly = async (options: {
+        issue: MeasurementQualityIssue;
+        T?: number;
+        debug?: Record<string, unknown>;
+      }) => {
+        addQualityIssue(options.issue);
+        const resultId = await saveMeasurementResult({
+          analysisStatus: "diagnostic-only",
+          qualityIssues: qualityIssues.slice(),
+          ...(Number.isFinite(options.T) && options.T! > 0
+            ? { T: options.T }
+            : {}),
+          points: [],
+          debug: commonDiagnosticDebug({
+            analysisFailureCode: options.issue,
+            ...(options.debug ?? {}),
+          }),
+        });
+        clearProcessingActivity();
+        setProgress(100);
+        setPhase("done");
+        setStatus(t("processing.diagnostic_ready"));
+        if (!cancelledRef.current) {
+          (router as any).push({
+            pathname: "/results",
+            params: { resultId },
+          });
+        }
+      };
+
       if (extracted.length < 4) {
-        setPhase("error");
-        setStatus(
-          t("processing.too_few_frames", { count: extracted.length })
-        );
+        await finishDiagnosticOnly({
+          issue: extractionFailure
+            ? "frame-extraction-interrupted"
+            : "too-few-frames",
+        });
         return;
       }
 
@@ -820,15 +1431,24 @@ export default function ProcessingScreen() {
         focalSourceLabel = t("processing.focal_default");
       }
       if (nativeReaderSessionId) {
-        await closeTimestampedVideoReader(nativeReaderSessionId);
+        const sessionId = nativeReaderSessionId;
         nativeReaderSessionId = undefined;
+        try {
+          await closeTimestampedVideoReader(sessionId);
+        } catch (error) {
+          // Reader shutdown is cleanup. A timeout here must not discard an
+          // otherwise usable measurement or its diagnostic result.
+          console.warn(
+            "Video reader cleanup failed:",
+            error instanceof Error ? error.message : error
+          );
+        }
       }
 
       setTracking(tracking);
 
       if (tracking.frames.length === 0) {
-        setPhase("error");
-        setStatus(t("processing.ball_not_found"));
+        await finishDiagnosticOnly({ issue: "ball-not-found" });
         return;
       }
 
@@ -847,6 +1467,7 @@ export default function ProcessingScreen() {
       setPhase("computing");
       setStatus(t("processing.analyzing_segments"));
       setProgress(85);
+      clearProcessingActivity();
 
       // Drop trailing static detections — expo-video-thumbnails clamps
       // past video end, so the detector sees identical phantom frames.
@@ -868,26 +1489,25 @@ export default function ProcessingScreen() {
         tracking.frames = tracking.frames.slice(0, trimEnd);
       }
       if (tracking.frames.length === 0) {
-        setPhase("error");
-        setStatus(
-          t("processing.ball_not_moving", { color: ballColor })
-        );
+        await finishDiagnosticOnly({ issue: "ball-track-static" });
         return;
       }
       // Drop low-confidence detections before any analysis. Refine fallback
       // frames are deliberately below this cutoff so approximate low-res
       // diameters do not bias distance.
-      const MIN_CONFIDENCE = 0.2;
       const framesAfterTrim = tracking.frames.length;
+      const strictConfidenceFrames = tracking.frames.filter(
+        (frame) => frame.confidence >= STRICT_MIN_TRACKING_CONFIDENCE
+      ).length;
       tracking.frames = tracking.frames.filter(
-        (f) => f.confidence >= MIN_CONFIDENCE
+        (frame) => frame.confidence >= RELAXED_MIN_TRACKING_CONFIDENCE
       );
       const lowConfidenceRejected = framesAfterTrim - tracking.frames.length;
+      if (tracking.frames.length > strictConfidenceFrames) {
+        addQualityIssue("relaxed-tracking-confidence");
+      }
       if (tracking.frames.length === 0) {
-        setPhase("error");
-        setStatus(
-          t("processing.low_confidence", { color: ballColor })
-        );
+        await finishDiagnosticOnly({ issue: "low-tracking-confidence" });
         return;
       }
 
@@ -897,18 +1517,23 @@ export default function ProcessingScreen() {
             MAX_REASONABLE_BALL_DIAMETER_FRAME_RATIO
           : Infinity;
       const framesAfterConfidence = tracking.frames.length;
+      const relaxedSizeFrameCount = tracking.frames.filter(
+        (frame) =>
+          frame.pixelDiameter >= RELAXED_MIN_BALL_DIAMETER_PX &&
+          frame.pixelDiameter < MIN_REASONABLE_BALL_DIAMETER_PX
+      ).length;
       tracking.frames = tracking.frames.filter(
         (f) =>
-          f.pixelDiameter >= MIN_REASONABLE_BALL_DIAMETER_PX &&
+          f.pixelDiameter >= RELAXED_MIN_BALL_DIAMETER_PX &&
           f.pixelDiameter <= maxReasonableBallDiameterPx
       );
+      if (relaxedSizeFrameCount > 0) {
+        addQualityIssue("relaxed-ball-size");
+      }
       const unreasonableSizeRejected =
         framesAfterConfidence - tracking.frames.length;
       if (tracking.frames.length === 0) {
-        setPhase("error");
-        setStatus(
-          t("processing.low_confidence", { color: ballColor })
-        );
+        await finishDiagnosticOnly({ issue: "invalid-ball-size" });
         return;
       }
       const postFilterFrames = tracking.frames.length;
@@ -951,37 +1576,63 @@ export default function ProcessingScreen() {
             frame.timeSec >= startSec && frame.timeSec < endSec
         );
 
-        const worldFrames = windowFrames.map((frame) => {
-          const orientation = orientationAt(frame.timeSec);
-          const frameIntrinsics = cameraIntrinsicsAt(
-            captureSidecar.calibration,
-            frame.timeSec,
-            imageWidth,
-            imageHeight
-          );
-          const world = reconstructBallWorldPosition({
-            xPx: frame.x,
-            yPx: frame.y,
-            pixelDiameter: frame.pixelDiameter,
-            focalPx: frameIntrinsics?.fx ?? focalPx,
-            focalYPx: frameIntrinsics?.fy ?? focalYPx,
-            principalX: frameIntrinsics?.cx ?? cx,
-            principalY: frameIntrinsics?.cy ?? cy,
-            physicalDiameterM: ball.diameter,
-            rollRad: orientation.roll,
-            pitchDownRad: orientation.pitchDown,
-            radiusUncertaintyPx: frame.radiusUncertaintyPx,
-          });
-          return {
-            ...frame,
-            verticalM: world.verticalDownM,
-            horizontalDistanceM: world.horizontalDistanceM,
-            lateralM: world.lateralM,
-            relativeRangeUncertainty: world.relativeRangeUncertainty,
-          };
+        let rejectedGeometryFrames = 0;
+        const worldFrames = windowFrames.flatMap((frame) => {
+          try {
+            const orientation = orientationAt(frame.timeSec);
+            const frameIntrinsics = cameraIntrinsicsAt(
+              captureSidecar.calibration,
+              frame.timeSec,
+              imageWidth,
+              imageHeight
+            );
+            const world = reconstructBallWorldPosition({
+              xPx: frame.x,
+              yPx: frame.y,
+              pixelDiameter: frame.pixelDiameter,
+              focalPx: frameIntrinsics?.fx ?? focalPx,
+              focalYPx: frameIntrinsics?.fy ?? focalYPx,
+              principalX: frameIntrinsics?.cx ?? cx,
+              principalY: frameIntrinsics?.cy ?? cy,
+              physicalDiameterM: ball.diameter,
+              rollRad: orientation.roll,
+              pitchDownRad: orientation.pitchDown,
+              radiusUncertaintyPx: frame.radiusUncertaintyPx,
+            });
+            return [{
+              ...frame,
+              verticalM: world.verticalDownM,
+              horizontalDistanceM: world.horizontalDistanceM,
+              lateralM: world.lateralM,
+              relativeRangeUncertainty: world.relativeRangeUncertainty,
+            }];
+          } catch {
+            rejectedGeometryFrames++;
+            return [];
+          }
         });
+        if (rejectedGeometryFrames > 0) {
+          addQualityIssue("geometry-frame-rejections");
+        }
 
-        const cleanFrames = filterCleanStationaryFrames(worldFrames).frames;
+        const cleanResult = filterCleanStationaryFrames(worldFrames);
+        let cleanFrames = cleanResult.frames;
+        if (
+          cleanFrames.length < MIN_FIT_SAMPLES &&
+          worldFrames.length >= MIN_FIT_SAMPLES
+        ) {
+          cleanFrames = worldFrames.filter(
+            (frame) => frame.relativeRangeUncertainty <= 0.5
+          );
+          if (cleanFrames.length < MIN_FIT_SAMPLES) {
+            cleanFrames = worldFrames;
+          }
+          addQualityIssue("relaxed-stationary-filter");
+        }
+        if (cleanFrames.length === 0) {
+          framesByMeasurement.push([]);
+          continue;
+        }
 
         const verticalSmoothed = medianSmoothSamplesByTime(
           cleanFrames.map((frame) => ({
@@ -1027,12 +1678,19 @@ export default function ProcessingScreen() {
           )
         );
         const diameterCut = Math.max(0.5, 1.4826 * 2.5 * diameterMad);
-        framesByMeasurement.push(
-          analyzedFrames.filter(
-            (frame) =>
-              Math.abs(frame.smoothedPixD - diameterCenter) <= diameterCut
-          )
+        const diameterFilteredFrames = analyzedFrames.filter(
+          (frame) =>
+            Math.abs(frame.smoothedPixD - diameterCenter) <= diameterCut
         );
+        if (
+          diameterFilteredFrames.length < MIN_FIT_SAMPLES &&
+          analyzedFrames.length >= MIN_FIT_SAMPLES
+        ) {
+          framesByMeasurement.push(analyzedFrames);
+          addQualityIssue("relaxed-diameter-filter");
+        } else {
+          framesByMeasurement.push(diameterFilteredFrames);
+        }
       }
 
       // The designated first hold is always the reference. A partial clean
@@ -1052,13 +1710,21 @@ export default function ProcessingScreen() {
         referenceTemporalCoverage.durationSec < WAVE_MIN_PERIOD_SEC * 2 ||
         referenceTemporalCoverage.coverage < MIN_SEGMENT_TRACKING_COVERAGE
       ) {
-        setPhase("error");
-        setStatus(
-          t("processing.no_segments", {
-            color: ballColor,
-            sec: SEGMENT_SEC,
-          })
-        );
+        addQualityIssue("weak-reference-coverage");
+      }
+      if (
+        periodFrames.length < MIN_FIT_SAMPLES ||
+        referenceTemporalCoverage.coverage < RELAXED_MIN_TRACKING_COVERAGE
+      ) {
+        await finishDiagnosticOnly({
+          issue: "reference-track-unavailable",
+          debug: {
+            referenceCleanDurationSec:
+              Math.round(referenceTemporalCoverage.durationSec * 10) / 10,
+            referenceTemporalCoverage:
+              Math.round(referenceTemporalCoverage.coverage * 1000) / 1000,
+          },
+        });
         return;
       }
       const referenceDiameterPx = median(
@@ -1069,7 +1735,7 @@ export default function ProcessingScreen() {
         timeSec: frame.timeSec,
         y: frame.yWave,
       }));
-      let spectralComponents: ReturnType<typeof estimateDominantPeriods>;
+      let spectralComponents: ReturnType<typeof estimateDominantPeriods> = [];
       try {
         spectralComponents = estimateDominantPeriods(spectrumSamples, FPS, {
           minPeriodSec: WAVE_MIN_PERIOD_SEC,
@@ -1082,14 +1748,24 @@ export default function ProcessingScreen() {
           minCycleCount: MIN_COMPLETE_WAVE_CYCLES,
         });
       } catch {
-        setPhase("error");
-        setStatus(t("processing.no_stable_periods"));
-        return;
+        spectralComponents = [];
       }
       if (spectralComponents.length === 0) {
-        setPhase("error");
-        setStatus(t("processing.no_usable_periods"));
-        return;
+        addQualityIssue("relaxed-ball-period");
+        try {
+          spectralComponents = estimateDominantPeriods(spectrumSamples, FPS, {
+            minPeriodSec: RELAXED_WAVE_MIN_PERIOD_SEC,
+            maxPeriodSec: RELAXED_WAVE_MAX_PERIOD_SEC,
+            coarseStepSec: WAVE_PERIOD_STEP_SEC,
+            maxComponents: 3,
+            cycleWindowSec: referenceTemporalCoverage.durationSec,
+            minCycleCount: RELAXED_MIN_COMPLETE_WAVE_CYCLES,
+            minConfidence: 0,
+            fullConfidenceCycles: 3,
+          });
+        } catch {
+          spectralComponents = [];
+        }
       }
       const periodMeasurementBounds = measurementTimeBounds(
         periodMeasurementIndex
@@ -1103,6 +1779,7 @@ export default function ProcessingScreen() {
           sample.timeSec < periodMeasurementBounds.endSec &&
           acceptedReferenceFrameIndices.has(sample.frameIndex)
       );
+      let usedRelaxedWaterSpectrum = false;
       const waterStripFits: WaterStripPeriodFit[] = Array.from(
         new Set(
           referenceWaterStripSamples.map(
@@ -1118,7 +1795,7 @@ export default function ProcessingScreen() {
             (sample) =>
               sample.regionId === regionId && sample.angleDeg === angleDeg
           );
-          if (angleSamples.length < WATER_STRIP_MIN_SAMPLES) return null;
+          if (angleSamples.length < MIN_FIT_SAMPLES) return null;
           try {
             const filtered = bandPassSamples(
               angleSamples.map((sample) => ({
@@ -1134,7 +1811,7 @@ export default function ProcessingScreen() {
                 slowRadiusSec: WAVE_SLOW_DRIFT_RADIUS_SEC,
               }
             );
-            const components = estimateDominantPeriods(filtered, FPS, {
+            let components = estimateDominantPeriods(filtered, FPS, {
               minPeriodSec: WAVE_MIN_PERIOD_SEC,
               maxPeriodSec: WAVE_MAX_PERIOD_SEC,
               coarseStepSec: WAVE_PERIOD_STEP_SEC,
@@ -1145,6 +1822,19 @@ export default function ProcessingScreen() {
               minCycleCount: MIN_COMPLETE_WAVE_CYCLES,
               minConfidence: 0.05,
             });
+            if (components.length === 0) {
+              components = estimateDominantPeriods(filtered, FPS, {
+                minPeriodSec: RELAXED_WAVE_MIN_PERIOD_SEC,
+                maxPeriodSec: RELAXED_WAVE_MAX_PERIOD_SEC,
+                coarseStepSec: WAVE_PERIOD_STEP_SEC,
+                maxComponents: 3,
+                cycleWindowSec: referenceTemporalCoverage.durationSec,
+                minCycleCount: RELAXED_MIN_COMPLETE_WAVE_CYCLES,
+                minConfidence: 0,
+                fullConfidenceCycles: 3,
+              });
+              if (components.length > 0) usedRelaxedWaterSpectrum = true;
+            }
             const component = components[0];
             if (!component) return null;
             const acceptedUsableFraction =
@@ -1188,42 +1878,120 @@ export default function ProcessingScreen() {
             splitPeriodDifferenceSec: number;
           } => fit !== null
         );
-      const bestWaterStripFit = selectBestWaterStripFit(waterStripFits);
+      let bestWaterStripFit = selectBestWaterStripFit(waterStripFits);
+      if (!bestWaterStripFit) {
+        bestWaterStripFit = selectRelaxedWaterStripFit(waterStripFits);
+        if (bestWaterStripFit) addQualityIssue("relaxed-water-period");
+      }
+      if (usedRelaxedWaterSpectrum && bestWaterStripFit) {
+        addQualityIssue("relaxed-water-period");
+      }
+
+      if (
+        spectralComponents.length === 0 &&
+        bestWaterStripFit &&
+        spectrumSamples.length >= MIN_FIT_SAMPLES
+      ) {
+        try {
+          const waterLockedFit = fitSineAtFrequency(
+            spectrumSamples,
+            FPS,
+            bestWaterStripFit.frequency
+          );
+          if (waterLockedFit.amplitude > 0) {
+            const cycleCount =
+              referenceTemporalCoverage.durationSec /
+              bestWaterStripFit.period;
+            spectralComponents = [{
+              period: bestWaterStripFit.period,
+              frequency: bestWaterStripFit.frequency,
+              amplitude: waterLockedFit.amplitude,
+              power: waterLockedFit.amplitude ** 2,
+              powerShare: 1,
+              confidence:
+                waterLockedFit.confidence *
+                referenceTemporalCoverage.coverage,
+              cycleCount,
+              cycleConfidence: Math.min(1, cycleCount / 2),
+              periodUncertaintySec:
+                bestWaterStripFit.periodUncertaintySec ??
+                WAVE_PERIOD_STEP_SEC,
+              splitPeriodDifferenceSec:
+                bestWaterStripFit.splitPeriodDifferenceSec ?? 0,
+              temporalCoverage: referenceTemporalCoverage.coverage,
+            }];
+            addQualityIssue("water-supported-ball-period");
+          }
+        } catch {
+          spectralComponents = [];
+        }
+      }
+
+      if (spectralComponents.length === 0) {
+        await finishDiagnosticOnly({
+          issue: "period-unavailable",
+          debug: {
+            referenceDiameterPx:
+              Math.round(referenceDiameterPx * 10) / 10,
+            referenceCleanDurationSec:
+              Math.round(referenceTemporalCoverage.durationSec * 10) / 10,
+            referenceTemporalCoverage:
+              Math.round(referenceTemporalCoverage.coverage * 1000) / 1000,
+          },
+        });
+        return;
+      }
+
       const ballComponent = spectralComponents[0];
       const ballPeriod = ballComponent.period;
       if (
         ballComponent.cycleCount < MIN_COMPLETE_WAVE_CYCLES
       ) {
-        setPhase("error");
-        setStatus(t("processing.ball_period_detection_failed"));
-        return;
+        addQualityIssue("relaxed-ball-period");
       }
-      if (
-        !bestWaterStripFit ||
-        bestWaterStripFit.confidence < MIN_WATER_STRIP_CONFIDENCE
-      ) {
-        setPhase("error");
-        setStatus(t("processing.water_strip_detection_failed"));
-        return;
-      }
-      const supportedWaterStripFits = waterFitsSupportingSelection(
-        waterStripFits,
-        bestWaterStripFit
-      );
-      const periodResolution = selectJointCalculationPeriod(
-        spectralComponents.map((component) => ({
-          period: component.period,
-          confidence: component.confidence,
-          powerShare: component.powerShare,
-          periodUncertaintySec: component.periodUncertaintySec,
-        })),
-        supportedWaterStripFits.map((fit) => ({
-          period: fit.period,
-          confidence: fit.confidence * fit.meanUsableFraction,
-          periodUncertaintySec: fit.periodUncertaintySec,
-        }))
-      );
+      const supportedWaterStripFits = bestWaterStripFit
+        ? waterFitsSupportingSelection(waterStripFits, bestWaterStripFit)
+        : [];
+      const usableWaterFits =
+        supportedWaterStripFits.length > 0
+          ? supportedWaterStripFits
+          : bestWaterStripFit
+            ? [bestWaterStripFit]
+            : [];
+      const periodResolution = bestWaterStripFit
+        ? selectJointCalculationPeriod(
+            spectralComponents.map((component) => ({
+              period: component.period,
+              confidence: component.confidence,
+              powerShare: component.powerShare,
+              periodUncertaintySec: component.periodUncertaintySec,
+            })),
+            usableWaterFits.map((fit) => ({
+              period: fit.period,
+              confidence: fit.confidence * fit.meanUsableFraction,
+              periodUncertaintySec: fit.periodUncertaintySec,
+            }))
+          )
+        : {
+            period: ballPeriod,
+            differenceRatio: NaN,
+            usedAverage: false,
+            selectionMethod: "ball" as const,
+            confidence: ballComponent.confidence * 0.6,
+          };
       const calculationPeriod = periodResolution.period;
+      const periodEvidenceDisagrees = Boolean(
+        bestWaterStripFit &&
+          !ballSpectrumAndStripPeriodAgree(
+            spectralComponents.map((component) => component.period),
+            bestWaterStripFit.period
+          )
+      );
+      if (!bestWaterStripFit) {
+        addQualityIssue("water-period-unavailable");
+      } else if (periodEvidenceDisagrees) {
+        addQualityIssue("period-disagreement");
+      }
       let diagnosticPeriodCandidates: ReturnType<
         typeof estimateDiagnosticPeriodCandidates
       > = [];
@@ -1279,10 +2047,6 @@ export default function ProcessingScreen() {
               : 1 / rawCalculationComponents.length,
         })
       );
-      const componentFrequencies = calculationComponents.map(
-        (component) => component.frequency
-      );
-
       type SegmentComponent = {
         period: number;
         amplitudeM: number;
@@ -1305,10 +2069,13 @@ export default function ProcessingScreen() {
         components: SegmentComponent[];
       };
       const segments: Segment[] = [];
+      let referenceSupportedCalculationComponents:
+        | typeof calculationComponents
+        | undefined;
 
       for (let s = 0; s < numSegments; s++) {
-        const segmentFrames = framesByMeasurement[s];
-        if (segmentFrames.length < WATER_STRIP_MIN_SAMPLES) continue;
+        const segmentFrames = framesByMeasurement[s] ?? [];
+        if (segmentFrames.length < MIN_FIT_SAMPLES) continue;
         const segmentTemporal = assessTemporalCoverage(
           segmentFrames.map((frame) => ({
             frameIndex: frame.frameIndex,
@@ -1317,12 +2084,21 @@ export default function ProcessingScreen() {
           })),
           FPS
         );
+        const effectiveSegmentDurationSec =
+          segmentTemporal.durationSec * segmentTemporal.coverage;
+        const passesStrictSegmentEvidence =
+          segmentFrames.length >= WATER_STRIP_MIN_SAMPLES &&
+          segmentTemporal.coverage >= MIN_SEGMENT_TRACKING_COVERAGE &&
+          effectiveSegmentDurationSec >= calculationPeriod * 1.5;
         if (
-          segmentTemporal.coverage < MIN_SEGMENT_TRACKING_COVERAGE ||
-          segmentTemporal.durationSec * segmentTemporal.coverage <
-            calculationPeriod * 1.5
+          segmentTemporal.coverage < RELAXED_MIN_TRACKING_COVERAGE ||
+          effectiveSegmentDurationSec <
+            calculationPeriod * RELAXED_SEGMENT_CYCLE_FRACTION
         ) {
           continue;
+        }
+        if (!passesStrictSegmentEvidence) {
+          addQualityIssue("relaxed-segment-coverage");
         }
 
         // MAD-based outlier reject on pixel diameter: kill splash /
@@ -1334,10 +2110,13 @@ export default function ProcessingScreen() {
         const medSeg = median(segPixD);
         const mad = median(segPixD.map((v) => Math.abs(v - medSeg)));
         const cut = Math.max(0.5, 1.4826 * 2.5 * mad);
-        const filteredFrames = segmentFrames.filter(
+        let filteredFrames = segmentFrames.filter(
           (frame) => Math.abs(frame.smoothedPixD - medSeg) <= cut
         );
-        if (filteredFrames.length < WATER_STRIP_MIN_SAMPLES) continue;
+        if (filteredFrames.length < MIN_FIT_SAMPLES) {
+          filteredFrames = segmentFrames;
+          addQualityIssue("relaxed-diameter-filter");
+        }
 
         const segmentSamples = filteredFrames.map((frame) => ({
           frameIndex: frame.frameIndex,
@@ -1345,12 +2124,29 @@ export default function ProcessingScreen() {
           y: frame.yWave,
         }));
 
+        // A multi-sine model uses an offset, a drift, and two coefficients per
+        // frequency. Sparse segments therefore fit only the strongest number
+        // of components that the available samples can support.
+        const maxComponentsForFrames = Math.max(
+          1,
+          Math.floor((segmentSamples.length - 3) / 2)
+        );
+        const availableCalculationComponents =
+          s === 0
+            ? calculationComponents
+            : referenceSupportedCalculationComponents;
+        if (!availableCalculationComponents?.length) continue;
+        const segmentCalculationComponents =
+          availableCalculationComponents.slice(0, maxComponentsForFrames);
+        const segmentComponentFrequencies = segmentCalculationComponents.map(
+          (component) => component.frequency
+        );
         let fit;
         try {
           fit = fitMultiSineAtFrequencies(
             segmentSamples,
             FPS,
-            componentFrequencies
+            segmentComponentFrequencies
           );
         } catch {
           continue;
@@ -1363,24 +2159,44 @@ export default function ProcessingScreen() {
           filteredFrames.map((frame) => frame.timeSec)
         );
 
-        const components = fit.components.map((component, idx) => {
-          const sourceComponent = calculationComponents[idx];
-          return {
-            period: sourceComponent.period,
-            amplitudeM: component.amplitude,
-            weight: sourceComponent.powerShare,
-            confidence: fit.confidence,
-          };
+        const components = fit.components.flatMap((component, idx) => {
+          const sourceComponent = segmentCalculationComponents[idx];
+          return Number.isFinite(component.amplitude) && component.amplitude > 0
+            ? [{
+                period: sourceComponent.period,
+                amplitudeM: component.amplitude,
+                weight: sourceComponent.powerShare,
+                confidence: fit.confidence,
+              }]
+            : [];
         });
+        if (s === 0) {
+          referenceSupportedCalculationComponents =
+            segmentCalculationComponents.filter((sourceComponent) =>
+              components.some(
+                (component) =>
+                  Math.abs(component.period - sourceComponent.period) < 0.001
+              )
+            );
+        }
         const amplitudeM = components[0]?.amplitudeM ?? 0;
         const distanceM = median(
           filteredFrames.map((frame) => frame.horizontalDistanceM)
         );
+        if (
+          !Number.isFinite(amplitudeM) ||
+          amplitudeM <= 0 ||
+          !Number.isFinite(distanceM) ||
+          distanceM < 0
+        ) {
+          continue;
+        }
 
         segments.push({
           measurementIndex: s,
           period: calculationPeriod,
-          periodConf: fit.confidence * calculationComponents[0].powerShare,
+          periodConf:
+            fit.confidence * segmentCalculationComponents[0].powerShare,
           amplitudeM,
           distanceM,
           frameIndex: filteredFrames[0].frameIndex,
@@ -1398,14 +2214,55 @@ export default function ProcessingScreen() {
         (segment) => segment.measurementIndex === 0
       );
       if (segments.length === 0 || !referenceSegment) {
-        setPhase("error");
-        setStatus(
-          t("processing.no_segments", {
-            color: ballColor,
-            sec: SEGMENT_SEC,
-          })
-        );
+        await finishDiagnosticOnly({
+          issue: "reference-amplitude-unavailable",
+          T: calculationPeriod,
+          debug: {
+            segmentCount: segments.length,
+            referenceDiameterPx:
+              Math.round(referenceDiameterPx * 10) / 10,
+            referenceCleanDurationSec:
+              Math.round(referenceTemporalCoverage.durationSec * 10) / 10,
+            referenceTemporalCoverage:
+              Math.round(referenceTemporalCoverage.coverage * 1000) / 1000,
+            ballPeriod: {
+              period: Math.round(ballComponent.period * 1000) / 1000,
+              confidence:
+                Math.round(ballComponent.confidence * 1000) / 1000,
+              cycleCount: ballComponent.cycleCount,
+              periodUncertaintySec: ballComponent.periodUncertaintySec,
+              temporalCoverage: ballComponent.temporalCoverage,
+              candidates: diagnosticPeriodCandidates.map((candidate) => ({
+                period: Math.round(candidate.period * 1000) / 1000,
+                confidence: Math.round(candidate.confidence * 1000) / 1000,
+                cycleCount: candidate.cycleCount,
+              })),
+            },
+            waterStrip: bestWaterStripFit
+              ? {
+                  angleDeg: bestWaterStripFit.angleDeg,
+                  period: bestWaterStripFit.period,
+                  confidence: bestWaterStripFit.confidence,
+                  cycleCount: bestWaterStripFit.cycleCount,
+                  samples: bestWaterStripFit.samples,
+                  usableFraction: bestWaterStripFit.meanUsableFraction,
+                  regionId: bestWaterStripFit.regionId,
+                  supportingRegions: bestWaterStripFit.supportingRegions,
+                }
+              : null,
+            calculationPeriod,
+            periodSelectionMethod: periodResolution.selectionMethod,
+            ...(Number.isFinite(periodResolution.differenceRatio)
+              ? { periodDifferenceRatio: periodResolution.differenceRatio }
+              : {}),
+            periodAgreementLimit: BALL_STRIP_AGREEMENT_TOLERANCE,
+          },
+        });
         return;
+      }
+
+      if (segments.length < numSegments) {
+        addQualityIssue("partial-segments");
       }
 
       setProgress(95);
@@ -1415,17 +2272,31 @@ export default function ProcessingScreen() {
       const period = referenceSegment.period;
       const detectorPeriodConfidence =
         periodResolution.confidence ??
-        combinePeriodConfidence(
-          ballComponent.confidence,
-          bestWaterStripFit.confidence,
-          periodResolution.differenceRatio
-        );
+        (bestWaterStripFit
+          ? combinePeriodConfidence(
+              ballComponent.confidence,
+              bestWaterStripFit.confidence,
+              periodResolution.differenceRatio
+            )
+          : ballComponent.confidence * 0.6);
       const periodConfidence = Math.min(
         referenceSegment.periodConf,
         detectorPeriodConfidence
       );
       const refAmp = referenceSegment.amplitudeM;
       const anchorDist = referenceSegment.distanceM;
+      if (!Number.isFinite(refAmp) || refAmp <= 0) {
+        await finishDiagnosticOnly({
+          issue: "reference-amplitude-unavailable",
+          T: period,
+          debug: {
+            segmentCount: segments.length,
+            calculationPeriod,
+            periodSelectionMethod: periodResolution.selectionMethod,
+          },
+        });
+        return;
+      }
       const usedFrames = segments.reduce(
         (sum, segment) => sum + segment.acceptedFrames,
         0
@@ -1466,22 +2337,33 @@ export default function ProcessingScreen() {
           : NaN;
 
       const referenceComponents = referenceSegment.components;
+      const referenceComponentPayloads = referenceComponents.map(
+        (component) => ({
+          period: component.period,
+          amplitude: component.amplitudeM,
+          weight: component.weight,
+          confidence: component.confidence,
+        })
+      );
       const points = segments.map((s) => ({
         distance: Math.round((anchorDist - s.distanceM) * 10) / 10,
         amplitude: s.amplitudeM,
         period: s.period,
         periodConf: s.periodConf,
-        components: s.components.map((component, idx) => ({
-          period: component.period,
-          amplitude: component.amplitudeM,
-          refAmplitude:
-            referenceComponents[idx]?.amplitudeM ?? component.amplitudeM,
-          weight: component.weight,
-          confidence: component.confidence,
-        })),
+        components: attachReferenceComponentAmplitudes(
+          s.components.map((component) => ({
+            period: component.period,
+            amplitude: component.amplitudeM,
+            weight: component.weight,
+            confidence: component.confidence,
+          })),
+          referenceComponentPayloads
+        ),
       }));
 
-      const componentSummary = calculationComponents
+      const componentSummary = (
+        referenceSupportedCalculationComponents ?? calculationComponents
+      )
         .map(
           (component) =>
             fmtNum(component.period, 1) +
@@ -1490,11 +2372,13 @@ export default function ProcessingScreen() {
             "%"
         )
         .join(", ");
-      const selectedWaterDiagnosticSamples = referenceWaterStripSamples.filter(
-        (sample) =>
-          sample.regionId === bestWaterStripFit.regionId &&
-          sample.angleDeg === bestWaterStripFit.angleDeg
-      );
+      const selectedWaterDiagnosticSamples = bestWaterStripFit
+        ? referenceWaterStripSamples.filter(
+            (sample) =>
+              sample.regionId === bestWaterStripFit.regionId &&
+              sample.angleDeg === bestWaterStripFit.angleDeg
+          )
+        : [];
       const meanOptional = (
         values: (number | undefined)[]
       ): number | undefined => {
@@ -1642,7 +2526,9 @@ export default function ProcessingScreen() {
         calculationPeriod: Math.round(calculationPeriod * 1000) / 1000,
         usedAveragePeriod: false,
         periodSelectionMethod: periodResolution.selectionMethod,
-        periodDifferenceRatio: periodResolution.differenceRatio,
+        ...(Number.isFinite(periodResolution.differenceRatio)
+          ? { periodDifferenceRatio: periodResolution.differenceRatio }
+          : {}),
         periodAgreementLimit: BALL_STRIP_AGREEMENT_TOLERANCE,
         referenceAmplitude: Math.round(refAmp * 10000) / 10000,
         referenceCleanDurationSec:
@@ -1663,7 +2549,20 @@ export default function ProcessingScreen() {
             f: frame.frameIndex,
           })),
       };
+      if (periodEvidenceDisagrees) {
+        // Contradictory independent period measurements are useful
+        // diagnostics, but not sufficient evidence for a defensible depth.
+        await finishDiagnosticOnly({
+          issue: "period-disagreement",
+          debug,
+        });
+        return;
+      }
       const resultId = await saveMeasurementResult({
+        analysisStatus: qualityIssues.length > 0 ? "low-quality" : "complete",
+        ...(qualityIssues.length > 0
+          ? { qualityIssues: qualityIssues.slice() }
+          : {}),
         T: period,
         Tconf: periodConfidence,
         As: refAmp,
@@ -1702,6 +2601,7 @@ export default function ProcessingScreen() {
       }
       setResultSummary(summary);
 
+      clearProcessingActivity();
       setProgress(100);
       setPhase("done");
       setStatus(
@@ -1722,6 +2622,7 @@ export default function ProcessingScreen() {
       }, 2000);
     } catch (e) {
       if (cancelledRef.current) return;
+      clearProcessingActivity();
       setPhase("error");
       setStatus(
         t("processing.error_prefix", {
@@ -1747,6 +2648,24 @@ export default function ProcessingScreen() {
   }
 
   const progressWidth = Math.min(progress, 100) + "%";
+  const activityStage = activitySnapshot
+    ? t(`processing.activity_${activitySnapshot.stage.replace(/-/g, "_")}`)
+    : undefined;
+  const activityText =
+    activitySnapshot && activityStage
+      ? Number.isFinite(activitySnapshot.totalFrames)
+        ? t("processing.activity_with_total", {
+            current: activitySnapshot.currentFrame,
+            total: activitySnapshot.totalFrames,
+            stage: activityStage,
+            seconds: activitySnapshot.elapsedSec,
+          })
+        : t("processing.activity_without_total", {
+            current: activitySnapshot.currentFrame,
+            stage: activityStage,
+            seconds: activitySnapshot.elapsedSec,
+          })
+      : undefined;
 
   return (
     <View style={styles.container}>
@@ -1755,6 +2674,20 @@ export default function ProcessingScreen() {
         source={{ html: VISION_ENGINE_HTML }}
         style={{ height: 0, width: 0, opacity: 0, position: "absolute" }}
         onMessage={onWebViewMsg}
+        onContentProcessDidTerminate={() =>
+          markVisionUnavailable(
+            t("processing.vision_engine_terminated"),
+            true
+          )
+        }
+        onError={(event) => {
+          event.preventDefault();
+          markVisionUnavailable(
+            event.nativeEvent.description ||
+              t("processing.vision_engine_unavailable"),
+            false
+          );
+        }}
         javaScriptEnabled
       />
 
@@ -1784,6 +2717,9 @@ export default function ProcessingScreen() {
         </Text>
 
         <Text style={styles.status}>{status}</Text>
+        {phase === "tracking" && activityText ? (
+          <Text style={styles.activity}>{activityText}</Text>
+        ) : null}
 
         {phase !== "error" && (
           <View style={styles.progressTrack}>
@@ -1852,6 +2788,13 @@ const styles = StyleSheet.create({
   status: {
     fontSize: 14, color: "#7a8ba3", textAlign: "center",
     marginBottom: 24, lineHeight: 20, paddingHorizontal: 16,
+  },
+  activity: {
+    color: "#8fc8e8",
+    fontSize: 12,
+    lineHeight: 17,
+    marginTop: 8,
+    textAlign: "center",
   },
   progressTrack: {
     width: "100%", height: 6, backgroundColor: "#1e2d42",

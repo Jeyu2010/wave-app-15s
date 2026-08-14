@@ -2,6 +2,8 @@ import { RefObject } from "react";
 import { WebView } from "react-native-webview";
 import * as FileSystem from "expo-file-system/legacy";
 import { ColorProfile, Detection } from "./ballDetector";
+import { withTimeout } from "./asyncTimeout";
+import { VisionRequestBroker } from "./visionRequestBroker";
 import {
   ANALYSIS_FRAME_RATE,
   MEASUREMENT_SEGMENT_SEC,
@@ -56,7 +58,10 @@ const WATER_STRIP_MIN_LENGTH_PX = 120;
 const WATER_STRIP_MAX_LENGTH_PX = 260;
 const WATER_STRIP_MIN_THICKNESS_PX = 10;
 const WATER_STRIP_BALL_EXCLUDE_RADIUS_PX = 20;
-const WATER_STRIP_MIN_USABLE_FRACTION = 0.8;
+// Keep partially clean strips for diagnostics and relaxed analysis. The
+// downstream strict selector still requires 80% clean-water coverage before a
+// run can be labelled complete.
+const WATER_STRIP_MIN_USABLE_FRACTION = 0.45;
 const WATER_STRIP_WHITE_LUMINANCE = 235;
 const WATER_STRIP_WHITE_CHROMA = 28;
 const WATER_STRIP_COLOR_DISTANCE = 0.16;
@@ -1524,10 +1529,10 @@ function refineDetection(blob, scale, fullW, fullH, profile, ballId, frameIndex,
     const radius = circle.diameter / 2;
     const relativeResidual = circle.residualPx / Math.max(1, radius);
     if (
-      candidate.aspectRatio < 0.4 ||
-      candidate.circularity < 0.18 ||
-      circle.edgeCoverage < 0.2 ||
-      relativeResidual > 0.75
+      candidate.aspectRatio < 0.25 ||
+      candidate.circularity < 0.08 ||
+      circle.edgeCoverage < 0.1 ||
+      relativeResidual > 1
     ) {
       continue;
     }
@@ -1635,8 +1640,10 @@ function adaptBallProfile(ballId, registeredProfile, imageData, detection) {
 // ---- MESSAGE HANDLER ----
 
 window.addEventListener('message', function(e) {
+  let activeRequestId = null;
   try {
     const msg = JSON.parse(e.data);
+    activeRequestId = msg.requestId || null;
 
     if (msg.type === 'loadImage') {
       const img = new Image();
@@ -1646,6 +1653,7 @@ window.addEventListener('message', function(e) {
         mainCtx.drawImage(img, 0, 0);
         window.ReactNativeWebView.postMessage(JSON.stringify({
           type: 'imageLoaded',
+          requestId: msg.requestId,
           width: img.width,
           height: img.height
         }));
@@ -1653,6 +1661,7 @@ window.addEventListener('message', function(e) {
       img.onerror = function() {
         window.ReactNativeWebView.postMessage(JSON.stringify({
           type: 'error',
+          requestId: msg.requestId,
           message: 'Failed to load image'
         }));
       };
@@ -1671,6 +1680,7 @@ window.addEventListener('message', function(e) {
       );
       window.ReactNativeWebView.postMessage(JSON.stringify({
         type: 'colorProfile',
+        requestId: msg.requestId,
         profile: profile
       }));
     }
@@ -1693,6 +1703,7 @@ window.addEventListener('message', function(e) {
       }
       window.ReactNativeWebView.postMessage(JSON.stringify({
         type: 'detections',
+        requestId: msg.requestId,
         results: results,
         frameIndex: msg.frameIndex
       }));
@@ -1741,6 +1752,7 @@ window.addEventListener('message', function(e) {
         }
         window.ReactNativeWebView.postMessage(JSON.stringify({
           type: 'detections',
+          requestId: msg.requestId,
           results: results,
           stripSignals: stripSignals,
           frameIndex: msg.frameIndex
@@ -1749,6 +1761,7 @@ window.addEventListener('message', function(e) {
       img.onerror = function() {
         window.ReactNativeWebView.postMessage(JSON.stringify({
           type: 'error',
+          requestId: msg.requestId,
           message: 'Failed to load image'
         }));
       };
@@ -1762,7 +1775,8 @@ window.addEventListener('message', function(e) {
       waterRegistration = {};
       staticWaterModels = {};
       window.ReactNativeWebView.postMessage(JSON.stringify({
-        type: 'trackingReset'
+        type: 'trackingReset',
+        requestId: msg.requestId
       }));
     }
 
@@ -1779,13 +1793,15 @@ window.addEventListener('message', function(e) {
         misses: 0
       };
       window.ReactNativeWebView.postMessage(JSON.stringify({
-        type: 'trackingSeeded'
+        type: 'trackingSeeded',
+        requestId: msg.requestId
       }));
     }
 
   } catch(err) {
     window.ReactNativeWebView.postMessage(JSON.stringify({
       type: 'error',
+      requestId: activeRequestId,
       message: err.message
     }));
   }
@@ -1800,33 +1816,51 @@ window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'ready' }));
 
 // ---- REACT NATIVE INTERFACE ----
 
-type PendingCallback = {
-  resolve: (data: any) => void;
-  reject: (err: Error) => void;
-  type: string;
+const FRAME_BASE64_TIMEOUT_MS = 10000;
+const VISION_CONTROL_TIMEOUT_MS = 10000;
+const VISION_DETECTION_TIMEOUT_MS = 12000;
+const visionRequestBroker = new VisionRequestBroker();
+
+type ReadyWaiter = {
+  resolve: () => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
 };
 
-let pendingCallbacks: PendingCallback[] = [];
+let readyWaiters: ReadyWaiter[] = [];
+
+function resolveReadyWaiters(): void {
+  const waiters = readyWaiters;
+  readyWaiters = [];
+  for (const waiter of waiters) {
+    clearTimeout(waiter.timer);
+    waiter.resolve();
+  }
+}
 
 export function handleVisionMessage(event: any) {
   try {
     const msg = JSON.parse(event.nativeEvent.data);
-
-    // An error from the WebView should reject whatever call is in flight,
-    // not wait for a phantom "error"-typed pending callback.
-    if (msg.type === "error" && pendingCallbacks.length > 0) {
-      const cb = pendingCallbacks.shift()!;
-      cb.reject(new Error(msg.message || "Vision engine error"));
+    if (msg.type === "ready") {
+      resolveReadyWaiters();
       return;
     }
-
-    const idx = pendingCallbacks.findIndex((cb) => cb.type === msg.type);
-    if (idx >= 0) {
-      const cb = pendingCallbacks[idx];
-      pendingCallbacks.splice(idx, 1);
-      cb.resolve(msg);
-    }
+    visionRequestBroker.handle(msg);
   } catch {}
+}
+
+export function rejectPendingVisionRequests(error: Error): void {
+  visionRequestBroker.rejectAll(error);
+}
+
+export function cancelVisionEngineWaiters(error: Error): void {
+  visionRequestBroker.rejectAll(error);
+  const waiters = readyWaiters;
+  readyWaiters = [];
+  for (const waiter of waiters) {
+    clearTimeout(waiter.timer);
+    waiter.reject(error);
+  }
 }
 
 function sendAndWait(
@@ -1835,47 +1869,54 @@ function sendAndWait(
   responseType: string,
   timeoutMs: number = 30000
 ): Promise<any> {
-  return new Promise((resolve, reject) => {
-    const cb: PendingCallback = { resolve, reject, type: responseType };
-    pendingCallbacks.push(cb);
-
-    webview.current?.postMessage(JSON.stringify(message));
-
-    setTimeout(() => {
-      const idx = pendingCallbacks.indexOf(cb);
-      if (idx >= 0) {
-        pendingCallbacks.splice(idx, 1);
-        reject(new Error("Vision engine timeout (" + responseType + ")"));
-      }
-    }, timeoutMs);
-  });
+  const request = visionRequestBroker.create(responseType, timeoutMs);
+  const target = webview.current;
+  if (!target) {
+    visionRequestBroker.reject(
+      request.requestId,
+      new Error("Vision engine is unavailable")
+    );
+    return request.promise;
+  }
+  try {
+    target.postMessage(
+      JSON.stringify({ ...message, requestId: request.requestId })
+    );
+  } catch (error) {
+    visionRequestBroker.reject(
+      request.requestId,
+      error instanceof Error ? error : new Error("Vision engine post failed")
+    );
+  }
+  return request.promise;
 }
 
-export function waitForReady(webview: RefObject<WebView | null>): Promise<void> {
-  return new Promise((resolve) => {
-    const cb: PendingCallback = {
-      resolve: () => resolve(),
-      reject: () => resolve(),
-      type: "ready",
+export function waitForReady(timeoutMs: number = 10000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const waiter: ReadyWaiter = {
+      resolve,
+      reject,
+      timer: setTimeout(() => {
+        const idx = readyWaiters.indexOf(waiter);
+        if (idx < 0) return;
+        readyWaiters.splice(idx, 1);
+        reject(new Error(`Vision engine did not become ready in ${timeoutMs} ms`));
+      }, timeoutMs),
     };
-    pendingCallbacks.push(cb);
-
-    setTimeout(() => {
-      const idx = pendingCallbacks.indexOf(cb);
-      if (idx >= 0) {
-        pendingCallbacks.splice(idx, 1);
-        resolve();
-      }
-    }, 5000);
+    readyWaiters.push(waiter);
   });
 }
 
 // Convert local URI to base64. One native call via expo-file-system —
 // avoids a fetch+Blob+FileReader round-trip per frame in the hot loop.
 async function uriToBase64(uri: string): Promise<string> {
-  return FileSystem.readAsStringAsync(uri, {
-    encoding: FileSystem.EncodingType.Base64,
-  });
+  return withTimeout(
+    FileSystem.readAsStringAsync(uri, {
+      encoding: FileSystem.EncodingType.Base64,
+    }),
+    FRAME_BASE64_TIMEOUT_MS,
+    "Frame base64 read"
+  );
 }
 
 // ---- PUBLIC API ----
@@ -1889,7 +1930,7 @@ export async function loadImage(
     webview,
     { type: "loadImage", base64 },
     "imageLoaded",
-    20000
+    VISION_DETECTION_TIMEOUT_MS
   );
   return { width: result.width, height: result.height };
 }
@@ -1904,7 +1945,8 @@ export async function sampleColor(
   const result = await sendAndWait(
     webview,
     { type: "sampleColor", x, y, radius, sensitivity },
-    "colorProfile"
+    "colorProfile",
+    VISION_CONTROL_TIMEOUT_MS
   );
   return result.profile;
 }
@@ -1936,20 +1978,35 @@ export async function detectBalls(
       staticMaskedFraction?: number;
     }[];
   }[];
+  timing: {
+    base64ReadMs: number;
+    visionMs: number;
+    totalMs: number;
+  };
 }> {
+  const totalStartedAt = Date.now();
+  const base64StartedAt = totalStartedAt;
   const base64 = await uriToBase64(frameUri);
+  const base64ReadMs = Date.now() - base64StartedAt;
 
   // One bridge round-trip per frame: load + detect in a single message.
+  const visionStartedAt = Date.now();
   const result = await sendAndWait(
     webview,
     { type: "loadAndDetect", base64, balls, frameIndex, timeSec },
     "detections",
-    30000
+    VISION_DETECTION_TIMEOUT_MS
   );
+  const visionMs = Date.now() - visionStartedAt;
 
   return {
     results: result.results,
     stripSignals: result.stripSignals ?? [],
+    timing: {
+      base64ReadMs,
+      visionMs,
+      totalMs: Date.now() - totalStartedAt,
+    },
   };
 }
 
@@ -1959,7 +2016,8 @@ export async function resetTracking(
   await sendAndWait(
     webview,
     { type: "resetTracking" },
-    "trackingReset"
+    "trackingReset",
+    VISION_CONTROL_TIMEOUT_MS
   );
 }
 
@@ -1983,6 +2041,7 @@ export async function seedTracking(
       frameIndex,
       timeSec,
     },
-    "trackingSeeded"
+    "trackingSeeded",
+    VISION_CONTROL_TIMEOUT_MS
   );
 }

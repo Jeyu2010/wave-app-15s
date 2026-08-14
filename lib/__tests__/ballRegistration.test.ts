@@ -1,6 +1,8 @@
 import {
   BALL_CIRCLE_NUDGE_DISPLAY_PX,
+  BALL_CIRCLE_RESIZE_DISPLAY_PX,
   MAX_BALL_CIRCLE_ZOOM,
+  MIN_BALL_CIRCLE_ZOOM,
   ballCircleViewportTransform,
   clampBallCircle,
   clampBallCircleZoom,
@@ -8,18 +10,30 @@ import {
   moveBallCircle,
   parseBallDiameterMeters,
   resizeBallCircle,
+  stepBallCircleZoom,
   viewportPointToImagePoint,
 } from "../ballRegistration";
 
 describe("ball registration circle", () => {
-  test("uses a fine four-point arrow-button movement", () => {
-    expect(BALL_CIRCLE_NUDGE_DISPLAY_PX).toBe(4);
+  test("uses fine two-point movement and radius adjustments", () => {
+    expect(BALL_CIRCLE_NUDGE_DISPLAY_PX).toBe(2);
+    expect(BALL_CIRCLE_RESIZE_DISPLAY_PX).toBe(2);
   });
 
-  test("limits editor zoom to ten times", () => {
+  test("zooms in and back out without going below the fitted view", () => {
     expect(clampBallCircleZoom(0)).toBe(1);
     expect(clampBallCircleZoom(7)).toBe(7);
     expect(clampBallCircleZoom(12)).toBe(MAX_BALL_CIRCLE_ZOOM);
+
+    const zoomedIn = stepBallCircleZoom(MIN_BALL_CIRCLE_ZOOM, 1);
+    expect(zoomedIn).toBe(2);
+    expect(stepBallCircleZoom(zoomedIn, -1)).toBe(MIN_BALL_CIRCLE_ZOOM);
+    expect(stepBallCircleZoom(MIN_BALL_CIRCLE_ZOOM, -1)).toBe(
+      MIN_BALL_CIRCLE_ZOOM
+    );
+    expect(stepBallCircleZoom(MAX_BALL_CIRCLE_ZOOM, 1)).toBe(
+      MAX_BALL_CIRCLE_ZOOM
+    );
   });
 
   test("round-trips original image coordinates at ten-times zoom", () => {
@@ -72,6 +86,31 @@ describe("ball registration circle", () => {
       clampBallCircle({ x: -20, y: 900, radius: 100 }, 1000, 800)
     ).toEqual({ x: 100, y: 700, radius: 100 });
   });
+
+  test.each([0.25, 2])(
+    "keeps button movement and resizing at two visible points at scale %s",
+    (scale) => {
+      const selection = { x: 500, y: 400, radius: 100 };
+      const moved = moveBallCircle(
+        selection,
+        BALL_CIRCLE_NUDGE_DISPLAY_PX,
+        0,
+        scale,
+        1000,
+        800
+      );
+      const resized = resizeBallCircle(
+        selection,
+        BALL_CIRCLE_RESIZE_DISPLAY_PX,
+        scale,
+        1000,
+        800
+      );
+
+      expect((moved.x - selection.x) * scale).toBeCloseTo(2);
+      expect((resized.radius - selection.radius) * scale).toBeCloseTo(2);
+    }
+  );
 
   test("resizes without crossing the image edge", () => {
     expect(

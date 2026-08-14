@@ -25,6 +25,26 @@ type MeasurementPoint = MeasurementPointPayload;
 type MeasurementDebug = {
   recordingDurationSec?: number;
   analyzedDurationSec?: number;
+  processingDurationSec?: number;
+  trackingDurationSec?: number;
+  averageFrameAnalysisMs?: number;
+  maximumFrameAnalysisMs?: number;
+  averageFrameReadMs?: number;
+  maximumFrameReadMs?: number;
+  averageVisionComputeMs?: number;
+  maximumVisionComputeMs?: number;
+  averageExtractionBatchMs?: number;
+  maximumExtractionBatchMs?: number;
+  averageFrameCleanupMs?: number;
+  maximumFrameCleanupMs?: number;
+  frameReadTimeoutCount?: number;
+  visionTimeoutCount?: number;
+  extractionTimeoutCount?: number;
+  visionRecoveryAttemptCount?: number;
+  visionRecoveryCount?: number;
+  visionTerminationCount?: number;
+  frameAnalysisInterruptedAt?: number;
+  extractionFailure?: string;
   frameRate?: number;
   sourceFrameRate?: number;
   frameTimestampSource?: "native" | "synthetic";
@@ -124,6 +144,10 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
+function isPositiveFiniteNumber(value: unknown): value is number {
+  return isFiniteNumber(value) && value > 0;
+}
+
 function DiagnosticRow({ label, value }: { label: string; value?: string }) {
   if (!value) return null;
   return (
@@ -192,6 +216,72 @@ function MeasurementDiagnostics({
         })
       : undefined,
   ].filter((part): part is string => typeof part === "string");
+  const frameTimingParts = [
+    isFiniteNumber(debug.averageFrameAnalysisMs) &&
+    isFiniteNumber(debug.maximumFrameAnalysisMs)
+      ? t("results.diag_frame_total_timing", {
+          average: fmtInt(debug.averageFrameAnalysisMs),
+          maximum: fmtInt(debug.maximumFrameAnalysisMs),
+        })
+      : undefined,
+    isFiniteNumber(debug.averageFrameReadMs) &&
+    isFiniteNumber(debug.maximumFrameReadMs)
+      ? t("results.diag_frame_read_timing", {
+          average: fmtInt(debug.averageFrameReadMs),
+          maximum: fmtInt(debug.maximumFrameReadMs),
+        })
+      : undefined,
+    isFiniteNumber(debug.averageVisionComputeMs) &&
+    isFiniteNumber(debug.maximumVisionComputeMs)
+      ? t("results.diag_vision_timing", {
+          average: fmtInt(debug.averageVisionComputeMs),
+          maximum: fmtInt(debug.maximumVisionComputeMs),
+        })
+      : undefined,
+    isFiniteNumber(debug.averageExtractionBatchMs) &&
+    isFiniteNumber(debug.maximumExtractionBatchMs)
+      ? t("results.diag_extraction_timing", {
+          average: fmtInt(debug.averageExtractionBatchMs),
+          maximum: fmtInt(debug.maximumExtractionBatchMs),
+        })
+      : undefined,
+    isFiniteNumber(debug.averageFrameCleanupMs) &&
+    isFiniteNumber(debug.maximumFrameCleanupMs)
+      ? t("results.diag_cleanup_timing", {
+          average: fmtInt(debug.averageFrameCleanupMs),
+          maximum: fmtInt(debug.maximumFrameCleanupMs),
+        })
+      : undefined,
+  ].filter((part): part is string => typeof part === "string");
+  const processingEventParts = [
+    isPositiveFiniteNumber(debug.frameReadTimeoutCount)
+      ? t("results.diag_event_frame_read_timeouts", {
+          count: fmtInt(debug.frameReadTimeoutCount),
+        })
+      : undefined,
+    isPositiveFiniteNumber(debug.visionTimeoutCount)
+      ? t("results.diag_event_vision_timeouts", {
+          count: fmtInt(debug.visionTimeoutCount),
+        })
+      : undefined,
+    isPositiveFiniteNumber(debug.extractionTimeoutCount)
+      ? t("results.diag_event_extraction_timeouts", {
+          count: fmtInt(debug.extractionTimeoutCount),
+        })
+      : undefined,
+    isFiniteNumber(debug.visionRecoveryCount) &&
+    isPositiveFiniteNumber(debug.visionRecoveryAttemptCount)
+      ? t("results.diag_event_recoveries", {
+          recovered: fmtInt(debug.visionRecoveryCount),
+          attempts: fmtInt(debug.visionRecoveryAttemptCount),
+        })
+      : undefined,
+    isPositiveFiniteNumber(debug.visionTerminationCount)
+      ? t("results.diag_event_terminations", {
+          count: fmtInt(debug.visionTerminationCount),
+        })
+      : undefined,
+  ].filter((part): part is string => typeof part === "string");
 
   const selectedPeriod = isFiniteNumber(debug.ballPeriod?.period)
     ? debug.ballPeriod.period
@@ -236,16 +326,22 @@ function MeasurementDiagnostics({
   const hasRecording =
     isFiniteNumber(debug.recordingDurationSec) ||
     isFiniteNumber(debug.analyzedDurationSec) ||
+    isFiniteNumber(debug.processingDurationSec) ||
+    isFiniteNumber(debug.trackingDurationSec) ||
     isFiniteNumber(debug.frameRate) ||
     isFiniteNumber(debug.sourceFrameRate) ||
     isFiniteNumber(debug.segmentCount) ||
-    frameParts.length > 0;
+    frameParts.length > 0 ||
+    Boolean(debug.extractionFailure);
   const hasBallTracking =
     isFiniteNumber(debug.physicalBallDiameter) ||
     isFiniteNumber(debug.seedDiameterPx) ||
     isFiniteNumber(debug.referenceDiameterPx) ||
     isFiniteNumber(debug.trackingCoverage) ||
-    isFiniteNumber(debug.averageTrackingConfidence);
+    isFiniteNumber(debug.averageTrackingConfidence) ||
+    frameTimingParts.length > 0 ||
+    processingEventParts.length > 0 ||
+    isFiniteNumber(debug.frameAnalysisInterruptedAt);
   const hasWavePeriod =
     isFiniteNumber(selectedPeriod) ||
     isFiniteNumber(selectedConfidence) ||
@@ -320,6 +416,22 @@ function MeasurementDiagnostics({
             }
           />
           <DiagnosticRow
+            label={t("results.diag_processing_duration")}
+            value={
+              isFiniteNumber(debug.processingDurationSec)
+                ? `${fmtNum(debug.processingDurationSec, 1)} s`
+                : undefined
+            }
+          />
+          <DiagnosticRow
+            label={t("results.diag_tracking_duration")}
+            value={
+              isFiniteNumber(debug.trackingDurationSec)
+                ? `${fmtNum(debug.trackingDurationSec, 1)} s`
+                : undefined
+            }
+          />
+          <DiagnosticRow
             label={t("results.diag_frame_rate")}
             value={
               isFiniteNumber(debug.frameRate)
@@ -355,6 +467,10 @@ function MeasurementDiagnostics({
           <DiagnosticRow
             label={t("results.diag_frames")}
             value={frameParts.join(" · ")}
+          />
+          <DiagnosticRow
+            label={t("results.diag_extraction_failure")}
+            value={debug.extractionFailure}
           />
         </DiagnosticSection>
       )}
@@ -398,6 +514,22 @@ function MeasurementDiagnostics({
             value={
               isFiniteNumber(debug.averageTrackingConfidence)
                 ? `${fmtNum(debug.averageTrackingConfidence * 100, 0)}%`
+                : undefined
+            }
+          />
+          <DiagnosticRow
+            label={t("results.diag_frame_timing")}
+            value={frameTimingParts.join(" · ")}
+          />
+          <DiagnosticRow
+            label={t("results.diag_processing_events")}
+            value={processingEventParts.join(" · ")}
+          />
+          <DiagnosticRow
+            label={t("results.diag_interrupted_frame")}
+            value={
+              isFiniteNumber(debug.frameAnalysisInterruptedAt)
+                ? fmtInt(debug.frameAnalysisInterruptedAt)
                 : undefined
             }
           />
@@ -886,30 +1018,37 @@ export default function ResultsScreen() {
     );
   }
 
-  const T = measurement.T;
-  const As = measurement.As;
+  const T = isPositiveFiniteNumber(measurement.T)
+    ? measurement.T
+    : undefined;
+  const As = isPositiveFiniteNumber(measurement.As)
+    ? measurement.As
+    : undefined;
   const Tconf = measurement.Tconf ?? NaN;
   const points: MeasurementPoint[] = measurement.points;
   const debug = (measurement.debug ?? null) as MeasurementDebug | null;
-
-  const confBadge = !isNaN(Tconf)
-    ? Tconf >= 0.7
-      ? { label: t("results.conf_high"), color: "#1D9E75" }
-      : Tconf >= 0.4
-      ? { label: t("results.conf_med"),  color: "#ef9f27" }
-      : { label: t("results.conf_low"),  color: "#e24b4a" }
-    : null;
+  const analysisStatus = measurement.analysisStatus ?? "complete";
+  const qualityIssues = measurement.qualityIssues ?? [];
+  const issueText = qualityIssues
+    .map((issue) =>
+      t(`results.quality_issue_${issue.replace(/-/g, "_")}`)
+    )
+    .map((issue) => `• ${issue}`)
+    .join("\n");
 
   // Compute depths. New recordings carry locked spectral components; old
   // payloads fall back to the single-period path.
-  const results = points
+  const results = (analysisStatus === "diagnostic-only" ? [] : points)
     .map((pt) => {
       const componentDepths = (pt.components ?? [])
         .map((component) => {
+          const referenceAmplitude =
+            component.refAmplitude ?? As;
+          if (!isPositiveFiniteNumber(referenceAmplitude)) return null;
           try {
             const depth = computeDepth(
               component.period,
-              component.refAmplitude ?? As,
+              referenceAmplitude,
               component.amplitude
             );
             return {
@@ -951,6 +1090,15 @@ export default function ResultsScreen() {
       }
 
       const tForSeg = pt.period ?? T;
+      if (!isPositiveFiniteNumber(tForSeg) || !isPositiveFiniteNumber(As)) {
+        return {
+          distance: pt.distance,
+          amplitude: pt.amplitude,
+          period: isPositiveFiniteNumber(tForSeg) ? tForSeg : NaN,
+          depth: NaN,
+          mixed: false,
+        };
+      }
       try {
         const depth = computeDepth(tForSeg, As, pt.amplitude);
         return {
@@ -974,6 +1122,18 @@ export default function ResultsScreen() {
 
   // Find max depth for the simple chart
   const validResults = results.filter((r) => !isNaN(r.depth));
+  const effectiveAnalysisStatus =
+    analysisStatus === "diagnostic-only" || validResults.length === 0
+      ? "diagnostic-only"
+      : analysisStatus;
+  const confBadge =
+    effectiveAnalysisStatus !== "diagnostic-only" && isFiniteNumber(Tconf)
+      ? Tconf >= 0.7
+        ? { label: t("results.conf_high"), color: "#1D9E75" }
+        : Tconf >= 0.4
+          ? { label: t("results.conf_med"), color: "#ef9f27" }
+          : { label: t("results.conf_low"), color: "#e24b4a" }
+      : null;
   const maxDepth =
     validResults.length > 0
       ? Math.max(...validResults.map((r) => r.depth))
@@ -989,7 +1149,11 @@ export default function ResultsScreen() {
       <Text style={styles.title}>{t("results.title")}</Text>
       <View style={styles.subtitleRow}>
         <Text style={styles.subtitle}>
-          {t("results.subtitle", { T, As, count: validResults.length })}
+          {effectiveAnalysisStatus !== "diagnostic-only" &&
+          T !== undefined &&
+          As !== undefined
+            ? t("results.subtitle", { T, As, count: validResults.length })
+            : t("results.diagnostic_subtitle")}
         </Text>
         {confBadge && (
           <View
@@ -1004,6 +1168,22 @@ export default function ResultsScreen() {
           </View>
         )}
       </View>
+
+      {effectiveAnalysisStatus !== "complete" && (
+        <View style={styles.warningCard}>
+          <Text style={styles.warningTitle}>
+            {effectiveAnalysisStatus === "diagnostic-only"
+              ? t("results.diagnostic_only_title")
+              : t("results.low_quality_title")}
+          </Text>
+          <Text style={styles.warningText}>
+            {effectiveAnalysisStatus === "diagnostic-only"
+              ? t("results.diagnostic_only_body")
+              : t("results.low_quality_body")}
+            {issueText.length > 0 ? `\n${issueText}` : ""}
+          </Text>
+        </View>
+      )}
 
       {debug?.usedAveragePeriod === true &&
         isFiniteNumber(debug.ballPeriod?.period) &&
@@ -1057,7 +1237,7 @@ export default function ResultsScreen() {
       {debug && (
         <MeasurementDiagnostics
           debug={debug}
-          fallbackPeriod={T}
+          fallbackPeriod={T ?? NaN}
           fallbackConfidence={Tconf}
         />
       )}
@@ -1074,78 +1254,100 @@ export default function ResultsScreen() {
       )}
 
       {/* Data Table */}
-      <View style={styles.table}>
-        <View style={styles.headerRow}>
-          <Text style={[styles.headerCell, { flex: 1 }]}>{t("results.col_dist")}</Text>
-          <Text style={[styles.headerCell, { flex: 0.9 }]}>{t("results.col_period")}</Text>
-          <Text style={[styles.headerCell, { flex: 1 }]}>{t("results.col_amp")}</Text>
-          <Text style={[styles.headerCell, { flex: 1 }]}>{t("results.col_amp_ratio")}</Text>
-          <Text style={[styles.headerCell, { flex: 1.2 }]}>{t("results.col_depth")}</Text>
-        </View>
-        {results.map((r, i) => (
-          <View
-            key={i}
-            style={[
-              styles.dataRow,
-              i % 2 === 0 ? styles.evenRow : styles.oddRow,
-            ]}
-          >
-            <Text style={[styles.dataCell, { flex: 1 }]}>
-              {fmtNum(r.distance, 1)}
+      {results.length > 0 && (
+        <View style={styles.table}>
+          <View style={styles.headerRow}>
+            <Text style={[styles.headerCell, { flex: 1 }]}>
+              {t("results.col_dist")}
             </Text>
-            <Text style={[styles.dataCell, { flex: 0.9 }]}>
-              {fmtNum(r.period, 2)}
-              {r.mixed ? t("results.row_mixed_suffix") : ""}
+            <Text style={[styles.headerCell, { flex: 0.9 }]}>
+              {t("results.col_period")}
             </Text>
-            <Text style={[styles.dataCell, { flex: 1 }]}>
-              {fmtNum(r.amplitude, 2)}
+            <Text style={[styles.headerCell, { flex: 1 }]}>
+              {t("results.col_amp")}
             </Text>
-            <Text style={[styles.dataCell, { flex: 1 }]}>
-              {fmtNum(r.amplitude / As, 3)}
+            <Text style={[styles.headerCell, { flex: 1 }]}>
+              {t("results.col_amp_ratio")}
             </Text>
-            <Text
-              style={[
-                styles.dataCell,
-                { flex: 1.2, fontWeight: "600" },
-                isNaN(r.depth) && { color: "#e24b4a" },
-              ]}
-            >
-              {isNaN(r.depth) ? t("results.row_error") : fmtNum(r.depth, 2)}
+            <Text style={[styles.headerCell, { flex: 1.2 }]}>
+              {t("results.col_depth")}
             </Text>
           </View>
-        ))}
-      </View>
+          {results.map((r, i) => (
+            <View
+              key={i}
+              style={[
+                styles.dataRow,
+                i % 2 === 0 ? styles.evenRow : styles.oddRow,
+              ]}
+            >
+              <Text style={[styles.dataCell, { flex: 1 }]}>
+                {fmtNum(r.distance, 1)}
+              </Text>
+              <Text style={[styles.dataCell, { flex: 0.9 }]}>
+                {isFiniteNumber(r.period)
+                  ? fmtNum(r.period, 2)
+                  : t("results.value_unavailable")}
+                {r.mixed ? t("results.row_mixed_suffix") : ""}
+              </Text>
+              <Text style={[styles.dataCell, { flex: 1 }]}>
+                {fmtNum(r.amplitude, 2)}
+              </Text>
+              <Text style={[styles.dataCell, { flex: 1 }]}>
+                {As !== undefined
+                  ? fmtNum(r.amplitude / As, 3)
+                  : t("results.value_unavailable")}
+              </Text>
+              <Text
+                style={[
+                  styles.dataCell,
+                  { flex: 1.2, fontWeight: "600" },
+                  isNaN(r.depth) && { color: "#e24b4a" },
+                ]}
+              >
+                {isNaN(r.depth)
+                  ? t("results.row_error")
+                  : fmtNum(r.depth, 2)}
+              </Text>
+            </View>
+          ))}
+        </View>
+      )}
 
       {/* Simple Bar Chart */}
-      <Text style={styles.chartTitle}>{t("results.chart_title")}</Text>
-      <Text style={styles.hint}>
-        {t("results.chart_hint")}
-      </Text>
-      <View style={styles.chart}>
-        {validResults.map((r, i) => {
-          const barHeight = (r.depth / maxDepth) * 160;
-          return (
-            <View key={i} style={styles.barColumn}>
-              <Text style={styles.depthLabel}>{fmtNum(r.depth, 1)}m</Text>
-              <View
-                style={[
-                  styles.bar,
-                  {
-                    height: barHeight,
-                    backgroundColor:
-                      r.depth > maxDepth * 0.7
-                        ? "#1a5c8a"
-                        : r.depth > maxDepth * 0.3
-                        ? "#4fc3f7"
-                        : "#81d4fa",
-                  },
-                ]}
-              />
-              <Text style={styles.distLabel}>{fmtNum(r.distance, 1)}m</Text>
-            </View>
-          );
-        })}
-      </View>
+      {validResults.length > 0 && (
+        <>
+          <Text style={styles.chartTitle}>{t("results.chart_title")}</Text>
+          <Text style={styles.hint}>{t("results.chart_hint")}</Text>
+          <View style={styles.chart}>
+            {validResults.map((r, i) => {
+              const barHeight = (r.depth / maxDepth) * 160;
+              return (
+                <View key={i} style={styles.barColumn}>
+                  <Text style={styles.depthLabel}>{fmtNum(r.depth, 1)}m</Text>
+                  <View
+                    style={[
+                      styles.bar,
+                      {
+                        height: barHeight,
+                        backgroundColor:
+                          r.depth > maxDepth * 0.7
+                            ? "#1a5c8a"
+                            : r.depth > maxDepth * 0.3
+                              ? "#4fc3f7"
+                              : "#81d4fa",
+                      },
+                    ]}
+                  />
+                  <Text style={styles.distLabel}>
+                    {fmtNum(r.distance, 1)}m
+                  </Text>
+                </View>
+              );
+            })}
+          </View>
+        </>
+      )}
 
       {/* Summary */}
       <View style={styles.summaryRow}>

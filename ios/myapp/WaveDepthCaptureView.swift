@@ -309,7 +309,7 @@ final class WaveDepthCaptureView: UIView,
       try lockMeasurementCamera()
       resetMetadata()
       let url = FileManager.default.temporaryDirectory
-        .appendingPathComponent("WaveDepth-(UUID().uuidString).mov")
+        .appendingPathComponent("WaveDepth-\(UUID().uuidString).mov")
       outputURL = url
       movieOutput.startRecording(to: url, recordingDelegate: self)
     } catch {

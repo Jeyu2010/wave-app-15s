@@ -6,9 +6,12 @@ export type BallCircleSelection = {
 
 export const MIN_BALL_CIRCLE_RADIUS_PX = 3;
 /** Fine movement used by both iPhone circle editors, measured on screen. */
-export const BALL_CIRCLE_NUDGE_DISPLAY_PX = 4;
+export const BALL_CIRCLE_NUDGE_DISPLAY_PX = 2;
+/** Fine radius adjustment used by both circle editors, measured on screen. */
+export const BALL_CIRCLE_RESIZE_DISPLAY_PX = 2;
 export const MIN_BALL_CIRCLE_ZOOM = 1;
 export const MAX_BALL_CIRCLE_ZOOM = 10;
+export const BALL_CIRCLE_ZOOM_STEP = 1;
 
 export type BallCircleViewportTransform = {
   scale: number;
@@ -28,6 +31,13 @@ export function clampBallCircleZoom(zoom: number): number {
     MIN_BALL_CIRCLE_ZOOM,
     MAX_BALL_CIRCLE_ZOOM
   );
+}
+
+export function stepBallCircleZoom(
+  zoom: number,
+  direction: -1 | 1
+): number {
+  return clampBallCircleZoom(zoom + direction * BALL_CIRCLE_ZOOM_STEP);
 }
 
 /**

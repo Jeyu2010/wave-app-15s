@@ -17,11 +17,13 @@ jest.mock("@react-native-async-storage/async-storage", () => ({
 }));
 
 import {
+  attachReferenceComponentAmplitudes,
   clearMeasurementResultsForTests,
   getMeasurementResult,
   loadMeasurementResult,
   MAX_STORED_RESULTS,
   saveMeasurementResult,
+  type StoredMeasurementResult,
   validateMeasurementResult,
 } from "../measurementResultStore";
 
@@ -45,6 +47,18 @@ describe("measurement result store", () => {
     expect(getMeasurementResult(id)).toBe(result);
   });
 
+  test("omits components without a measured reference amplitude", () => {
+    expect(
+      attachReferenceComponentAmplitudes(
+        [
+          { period: 4, amplitude: 0.2 },
+          { period: 6, amplitude: 0.1 },
+        ],
+        [{ period: 4, amplitude: 0.25 }]
+      )
+    ).toEqual([{ period: 4, amplitude: 0.2, refAmplitude: 0.25 }]);
+  });
+
   test("rejects malformed route payloads instead of letting results crash", () => {
     expect(validateMeasurementResult(null)).toBeNull();
     expect(
@@ -52,6 +66,78 @@ describe("measurement result store", () => {
         T: 5,
         As: 0.2,
         points: [{ distance: 0, amplitude: "bad" }],
+      })
+    ).toBeNull();
+  });
+
+  test("stores diagnostic-only results without inventing physics inputs", async () => {
+    const result: StoredMeasurementResult = {
+      analysisStatus: "diagnostic-only",
+      qualityIssues: ["period-unavailable"],
+      points: [],
+      debug: {
+        extractedFrames: 600,
+        detectedFrames: 240,
+        trackingCoverage: 0.4,
+      },
+    };
+
+    const id = await saveMeasurementResult(result);
+
+    expect(getMeasurementResult(id)).toBe(result);
+    expect(validateMeasurementResult(result)).toBe(result);
+  });
+
+  test("stores a diagnostic period without requiring a reference amplitude", () => {
+    const result = {
+      analysisStatus: "diagnostic-only" as const,
+      qualityIssues: ["reference-amplitude-unavailable"],
+      T: 5.4,
+      points: [],
+      debug: { calculationPeriod: 5.4 },
+    };
+
+    expect(validateMeasurementResult(result)).toBe(result);
+  });
+
+  test("keeps low-quality depth results subject to complete-result validation", () => {
+    expect(
+      validateMeasurementResult({
+        analysisStatus: "low-quality",
+        qualityIssues: ["water-period-unavailable"],
+        T: 5,
+        As: 0.2,
+        points: [{ distance: 0, amplitude: 0.2 }],
+      })
+    ).not.toBeNull();
+    expect(
+      validateMeasurementResult({
+        analysisStatus: "low-quality",
+        qualityIssues: ["water-period-unavailable"],
+        points: [],
+      })
+    ).toBeNull();
+  });
+
+  test("rejects malformed diagnostic status and issue payloads", () => {
+    expect(
+      validateMeasurementResult({
+        analysisStatus: "diagnostic-only",
+        T: 0,
+        points: [],
+      })
+    ).toBeNull();
+    expect(
+      validateMeasurementResult({
+        analysisStatus: "unknown",
+        points: [],
+      })
+    ).toBeNull();
+    expect(
+      validateMeasurementResult({
+        analysisStatus: "diagnostic-only",
+        qualityIssues: ["not-a-real-quality-issue"],
+        points: [],
       })
     ).toBeNull();
   });

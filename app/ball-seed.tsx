@@ -20,14 +20,15 @@ import {
 } from "../lib/fileCleanup";
 import {
   BALL_CIRCLE_NUDGE_DISPLAY_PX,
+  BALL_CIRCLE_RESIZE_DISPLAY_PX,
   MAX_BALL_CIRCLE_ZOOM,
   MIN_BALL_CIRCLE_ZOOM,
   ballCircleViewportTransform,
   clampBallCircle,
-  clampBallCircleZoom,
   createInitialBallCircle,
   moveBallCircle,
   resizeBallCircle,
+  stepBallCircleZoom,
   viewportPointToImagePoint,
 } from "../lib/ballRegistration";
 import type { BallCircleSelection } from "../lib/ballRegistration";
@@ -284,7 +285,7 @@ export default function BallSeedScreen() {
     setCircleSelection(
       resizeBallCircle(
         circleSelection,
-        direction * BALL_CIRCLE_NUDGE_DISPLAY_PX,
+        direction * BALL_CIRCLE_RESIZE_DISPLAY_PX,
         displayScale,
         frame.width,
         frame.height
@@ -294,7 +295,7 @@ export default function BallSeedScreen() {
 
   function adjustZoom(direction: -1 | 1) {
     if (!frame) return;
-    const nextZoom = clampBallCircleZoom(zoomLevel + direction);
+    const nextZoom = stepBallCircleZoom(zoomLevel, direction);
     if (nextZoom === zoomLevel) return;
     const focus = circleSelection ?? {
       x: frame.width / 2,

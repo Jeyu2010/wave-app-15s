@@ -79,6 +79,61 @@ export function selectBestWaterStripFit(
   return eligible[0] ?? null;
 }
 
+/**
+ * Best-effort selector used only after the normal water validation fails.
+ * It keeps the candidate tied to an observed signal, but permits sparse,
+ * single-region evidence so processing can continue with a visible warning.
+ */
+export function selectRelaxedWaterStripFit(
+  fits: WaterStripPeriodFit[],
+  options?: {
+    minCycleCount?: number;
+    minUsableFraction?: number;
+  }
+): WaterStripPeriodFit | null {
+  const minCycleCount = options?.minCycleCount ?? 0.75;
+  const minUsableFraction = options?.minUsableFraction ?? 0.35;
+  const candidates = fits
+    .filter(
+      (fit) =>
+        Number.isFinite(fit.period) &&
+        fit.period > 0 &&
+        Number.isFinite(fit.confidence) &&
+        fit.confidence >= 0 &&
+        fit.cycleCount >= minCycleCount &&
+        fit.meanUsableFraction >= minUsableFraction
+    )
+    .map((fit) => {
+      const supportingRegions = new Set(
+        fits
+          .filter(
+            (other) =>
+              other !== fit &&
+              other.cycleCount >= minCycleCount &&
+              other.meanUsableFraction >= minUsableFraction &&
+              periodDifferenceRatio(fit.period, other.period) <=
+                BALL_STRIP_AGREEMENT_TOLERANCE
+          )
+          .map((other) => other.regionId ?? "legacy")
+      );
+      supportingRegions.add(fit.regionId ?? "legacy");
+      return { ...fit, supportingRegions: supportingRegions.size };
+    })
+    .sort((a, b) => {
+      const scoreA =
+        Math.max(0.01, a.confidence) *
+        a.meanUsableFraction *
+        Math.min(1.25, 0.75 + 0.25 * (a.supportingRegions ?? 1));
+      const scoreB =
+        Math.max(0.01, b.confidence) *
+        b.meanUsableFraction *
+        Math.min(1.25, 0.75 + 0.25 * (b.supportingRegions ?? 1));
+      return scoreB - scoreA || b.samples - a.samples;
+    });
+
+  return candidates[0] ?? null;
+}
+
 function eligibleRegionIds(
   fits: WaterStripPeriodFit[],
   minConfidence: number
@@ -118,6 +173,16 @@ export function ballAndStripPeriodsAgree(
     ballPeriod > 0 &&
     stripPeriod > 0 &&
     periodDifferenceRatio(ballPeriod, stripPeriod) <= tolerance
+  );
+}
+
+export function ballSpectrumAndStripPeriodAgree(
+  ballPeriods: readonly number[],
+  stripPeriod: number,
+  tolerance: number = BALL_STRIP_AGREEMENT_TOLERANCE
+): boolean {
+  return ballPeriods.some((ballPeriod) =>
+    ballAndStripPeriodsAgree(ballPeriod, stripPeriod, tolerance)
   );
 }
 

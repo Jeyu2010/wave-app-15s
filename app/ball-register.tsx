@@ -26,6 +26,7 @@ import {
 } from "../lib/visionEngine";
 import {
   BALL_CIRCLE_NUDGE_DISPLAY_PX,
+  BALL_CIRCLE_RESIZE_DISPLAY_PX,
   clampBallCircle,
   createInitialBallCircle,
   moveBallCircle,
@@ -253,11 +254,10 @@ export default function BallRegisterScreen() {
 
   function adjustCircleSize(direction: -1 | 1) {
     if (!circleSelection || !imgDims) return;
-    const imageStep = Math.max(2, Math.min(imgDims.width, imgDims.height) * 0.02);
     setCircleSelection(
       resizeBallCircle(
         circleSelection,
-        direction * imageStep * photoScale,
+        direction * BALL_CIRCLE_RESIZE_DISPLAY_PX,
         photoScale,
         imgDims.width,
         imgDims.height

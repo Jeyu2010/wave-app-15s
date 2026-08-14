@@ -1,4 +1,9 @@
 import { NativeModules, Platform } from "react-native";
+import { withTimeout } from "./asyncTimeout";
+
+const VIDEO_READER_START_TIMEOUT_MS = 15000;
+const VIDEO_READER_BATCH_TIMEOUT_MS = 15000;
+const VIDEO_READER_CLOSE_TIMEOUT_MS = 8000;
 
 export type TimestampedVideoFrame = {
   uri: string;
@@ -53,7 +58,11 @@ export async function startTimestampedVideoReader(
   if (!hasNativeTimestampedVideoReader()) {
     throw new Error("Native timestamped video reader is unavailable");
   }
-  return nativeReader!.startVideoReader(videoUri, intervalMs, maxDurationSec);
+  return withTimeout(
+    nativeReader!.startVideoReader(videoUri, intervalMs, maxDurationSec),
+    VIDEO_READER_START_TIMEOUT_MS,
+    "Video reader start"
+  );
 }
 
 export async function readTimestampedVideoFrameBatch(
@@ -63,12 +72,20 @@ export async function readTimestampedVideoFrameBatch(
   if (!nativeReader?.readVideoFrameBatch) {
     throw new Error("Native timestamped video reader is unavailable");
   }
-  return nativeReader.readVideoFrameBatch(sessionId, batchSize);
+  return withTimeout(
+    nativeReader.readVideoFrameBatch(sessionId, batchSize),
+    VIDEO_READER_BATCH_TIMEOUT_MS,
+    "Video frame batch"
+  );
 }
 
 export async function closeTimestampedVideoReader(
   sessionId: string
 ): Promise<void> {
   if (!nativeReader?.closeVideoReader) return;
-  await nativeReader.closeVideoReader(sessionId);
+  await withTimeout(
+    nativeReader.closeVideoReader(sessionId),
+    VIDEO_READER_CLOSE_TIMEOUT_MS,
+    "Video reader close"
+  );
 }

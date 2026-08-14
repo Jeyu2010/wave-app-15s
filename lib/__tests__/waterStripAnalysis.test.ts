@@ -1,11 +1,13 @@
 import {
   ballAndStripPeriodsAgree,
+  ballSpectrumAndStripPeriodAgree,
   BALL_STRIP_AGREEMENT_TOLERANCE,
   combinePeriodConfidence,
   periodDifferenceRatio,
   resolveCalculationPeriod,
   selectJointCalculationPeriod,
   selectBestWaterStripFit,
+  selectRelaxedWaterStripFit,
   waterFitsSupportingSelection,
   WaterStripPeriodFit,
 } from "../waterStripAnalysis";
@@ -64,6 +66,45 @@ describe("water strip angle selection", () => {
 
     expect(best?.angleDeg).toBe(2);
   });
+
+  test("relaxed selection keeps weak single-region evidence for diagnostics", () => {
+    const fits = [
+      fit(0, 6.2, {
+        regionId: "left",
+        confidence: 0.03,
+        cycleCount: 1,
+        meanUsableFraction: 0.45,
+        samples: 24,
+      }),
+    ];
+
+    expect(selectBestWaterStripFit(fits)).toBeNull();
+    expect(selectRelaxedWaterStripFit(fits)?.period).toBe(6.2);
+  });
+
+  test("relaxed selection still rejects evidence shorter than three quarters of a cycle", () => {
+    expect(
+      selectRelaxedWaterStripFit([
+        fit(0, 6.2, {
+          confidence: 0.03,
+          cycleCount: 0.74,
+          meanUsableFraction: 0.45,
+        }),
+      ])
+    ).toBeNull();
+  });
+
+  test("relaxed selection still rejects a mostly obstructed water strip", () => {
+    expect(
+      selectRelaxedWaterStripFit([
+        fit(0, 6.2, {
+          confidence: 0.03,
+          cycleCount: 1,
+          meanUsableFraction: 0.34,
+        }),
+      ])
+    ).toBeNull();
+  });
 });
 
 describe("ball and strip agreement", () => {
@@ -87,6 +128,11 @@ describe("ball and strip agreement", () => {
     expect(
       ballAndStripPeriodsAgree(ballPeriod, boundaryStripPeriod + 0.0001)
     ).toBe(false);
+  });
+
+  test("checks strip evidence against actual ball spectral peaks", () => {
+    expect(ballSpectrumAndStripPeriodAgree([4, 8.1], 8)).toBe(true);
+    expect(ballSpectrumAndStripPeriodAgree([4, 4.4], 6)).toBe(false);
   });
 
   test("keeps the ball period when the measurements agree", () => {
