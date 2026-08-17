@@ -120,10 +120,8 @@ const RELAXED_WAVE_MIN_PERIOD_SEC = 1.5;
 const RELAXED_WAVE_MAX_PERIOD_SEC = 15;
 const RELAXED_MIN_COMPLETE_WAVE_CYCLES = 0.75;
 const WAVE_PERIOD_STEP_SEC = 0.1;
-const MIN_REASONABLE_BALL_DIAMETER_PX = 3;
 const RELAXED_MIN_BALL_DIAMETER_PX = 2;
 const MAX_REASONABLE_BALL_DIAMETER_FRAME_RATIO = 0.35;
-const STRICT_MIN_TRACKING_CONFIDENCE = 0.2;
 const RELAXED_MIN_TRACKING_CONFIDENCE = 0.05;
 const RELAXED_MIN_TRACKING_COVERAGE = 0.08;
 const MIN_FIT_SAMPLES = 6;
@@ -1537,9 +1535,6 @@ export default function ProcessingScreen() {
       // Drop low-confidence detections before any analysis. Refine fallback
       // frames are deliberately below this cutoff so approximate low-res
       // diameters do not bias distance.
-      const strictConfidenceFrames = tracking.frames.filter(
-        (frame) => frame.confidence >= STRICT_MIN_TRACKING_CONFIDENCE
-      ).length;
       tracking.frames = tracking.frames.filter(
         (frame) => frame.confidence >= RELAXED_MIN_TRACKING_CONFIDENCE
       );
@@ -1555,11 +1550,6 @@ export default function ProcessingScreen() {
           ? Math.min(imageWidth, imageHeight) *
             MAX_REASONABLE_BALL_DIAMETER_FRAME_RATIO
           : Infinity;
-      const relaxedSizeFrameCount = tracking.frames.filter(
-        (frame) =>
-          frame.pixelDiameter >= RELAXED_MIN_BALL_DIAMETER_PX &&
-          frame.pixelDiameter < MIN_REASONABLE_BALL_DIAMETER_PX
-      ).length;
       tracking.frames = tracking.frames.filter(
         (f) =>
           f.pixelDiameter >= RELAXED_MIN_BALL_DIAMETER_PX &&
@@ -1694,7 +1684,6 @@ export default function ProcessingScreen() {
         );
         sectionScales[s] = buildSectionScale(s, sectionOrientation);
 
-        let rejectedGeometryFrames = 0;
         const worldFrames = windowFrames.flatMap((frame) => {
           try {
             const orientation = orientationAt(frame.timeSec);
@@ -1733,7 +1722,6 @@ export default function ProcessingScreen() {
               relativeRangeUncertainty: world.relativeRangeUncertainty,
             }];
           } catch {
-            rejectedGeometryFrames++;
             return [];
           }
         });
@@ -1895,7 +1883,6 @@ export default function ProcessingScreen() {
           spectralComponents = [];
         }
       }
-      let usedRelaxedWaterSpectrum = false;
 
       /**
        * Water-cell period fits for one section. Each of the 2x2 ROI cells
@@ -1965,7 +1952,6 @@ export default function ProcessingScreen() {
                 minConfidence: 0,
                 fullConfidenceCycles: 3,
               });
-              if (components.length > 0) usedRelaxedWaterSpectrum = true;
             }
             const component = components[0];
             if (!component) return null;
@@ -2112,9 +2098,6 @@ export default function ProcessingScreen() {
         ballComponent.cycleCount < MIN_COMPLETE_WAVE_CYCLES
       ) {
       }
-      const waterEstimateCount = referenceEstimates.filter(
-        (estimate) => estimate.source !== "ball"
-      ).length;
       // Every section combines its own five numbers, so the reference result
       // can be read against the rest of the recording.
       const consensusBySection = framesByMeasurement.map((_frames, index) =>
@@ -2175,10 +2158,6 @@ export default function ProcessingScreen() {
         );
         const effectiveSegmentDurationSec =
           segmentTemporal.durationSec * segmentTemporal.coverage;
-        const passesStrictSegmentEvidence =
-          segmentFrames.length >= WATER_STRIP_MIN_SAMPLES &&
-          segmentTemporal.coverage >= MIN_SEGMENT_TRACKING_COVERAGE &&
-          effectiveSegmentDurationSec >= calculationPeriod * 1.5;
         if (
           segmentTemporal.coverage < RELAXED_MIN_TRACKING_COVERAGE ||
           effectiveSegmentDurationSec <

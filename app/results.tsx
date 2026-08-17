@@ -939,19 +939,6 @@ function MeasurementDiagnostics({
   );
 }
 
-function weightedMedian(
-  items: { value: number; weight: number }[]
-): number {
-  const sorted = [...items].sort((a, b) => a.value - b.value);
-  const totalWeight = sorted.reduce((sum, item) => sum + item.weight, 0);
-  let running = 0;
-  for (const item of sorted) {
-    running += item.weight;
-    if (running >= totalWeight / 2) return item.value;
-  }
-  return sorted[sorted.length - 1]?.value ?? NaN;
-}
-
 function firstParam(value: string | string[] | undefined): string | undefined {
   return Array.isArray(value) ? value[0] : value;
 }

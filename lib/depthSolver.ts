@@ -1,4 +1,4 @@
-import { G, Z_S, N_S, G_ZS } from "../constants/physics";
+import { G, G_ZS } from "../constants/physics";
 
 function nOfZ(z: number): number {
   return 0.5 * (1 + (2 * z) / Math.sinh(2 * z));

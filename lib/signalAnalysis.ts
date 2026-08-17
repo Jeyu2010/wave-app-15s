@@ -233,44 +233,6 @@ export function bandPassSamples(
   }));
 }
 
-function solveLinearSystem(M: number[][], b: number[]): number[] {
-  const n = b.length;
-  for (let col = 0; col < n; col++) {
-    let pivot = col;
-    let pivotMag = Math.abs(M[col][col]);
-    for (let row = col + 1; row < n; row++) {
-      const mag = Math.abs(M[row][col]);
-      if (mag > pivotMag) {
-        pivot = row;
-        pivotMag = mag;
-      }
-    }
-    if (pivotMag < 1e-12) {
-      throw new Error("Sine fit: singular system (degenerate samples)");
-    }
-    if (pivot !== col) {
-      const tmpRow = M[col];
-      M[col] = M[pivot];
-      M[pivot] = tmpRow;
-      const tmpB = b[col];
-      b[col] = b[pivot];
-      b[pivot] = tmpB;
-    }
-    for (let row = col + 1; row < n; row++) {
-      const factor = M[row][col] / M[col][col];
-      for (let k = col; k < n; k++) M[row][k] -= factor * M[col][k];
-      b[row] -= factor * b[col];
-    }
-  }
-  const x = new Array(n).fill(0);
-  for (let row = n - 1; row >= 0; row--) {
-    let sum = b[row];
-    for (let k = row + 1; k < n; k++) sum -= M[row][k] * x[k];
-    x[row] = sum / M[row][row];
-  }
-  return x;
-}
-
 /** Householder QR least-squares solve. Avoids squaring the condition number. */
 function solveLeastSquaresQR(design: number[][], values: number[]): number[] {
   const rowCount = design.length;
@@ -332,12 +294,6 @@ function solveLeastSquaresQR(design: number[][], values: number[]): number[] {
     solution[row] = sum / r[row][row];
   }
   return solution;
-}
-
-// Partial-pivot Gaussian elimination on a 4×4 system Mβ = b.
-// M is mutated in place.
-function solve4x4(M: number[][], b: number[]): number[] {
-  return solveLinearSystem(M, b);
 }
 
 // Solve y(t) = C + D·t + a·sin(2πft) + b·cos(2πft) for fixed f.
