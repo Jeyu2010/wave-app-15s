@@ -15,12 +15,18 @@ type VisionWaterApi = {
     y: number,
     diameter: number
   ): { x: number; y: number; confidence: number };
-  detectTetherLines(
+  measureFixedWaterRegions(
     image: ImageDataLike,
+    ballId: number,
     x: number,
     y: number,
-    diameter: number
-  ): { angle: number; score: number }[];
+    diameter: number,
+    frameIndex: number
+  ): {
+    regionId: string;
+    angleDeg: number;
+    usableFraction: number;
+  }[];
   updateStaticWaterModel(
     ballId: number,
     key: string,
@@ -52,7 +58,7 @@ function loadWaterApi(): VisionWaterApi {
   } as Record<string, unknown>;
   vm.createContext(context);
   vm.runInContext(
-    `${script}\nglobalThis.__waterApi = { estimateWaterRegistration, detectTetherLines, updateStaticWaterModel };`,
+    `${script}\nglobalThis.__waterApi = { estimateWaterRegistration, measureFixedWaterRegions, updateStaticWaterModel };`,
     context
   );
   return context.__waterApi as VisionWaterApi;
@@ -85,7 +91,7 @@ function texturedFrame(
   return { width, height, data };
 }
 
-describe("water-region camera registration and masks", () => {
+describe("water-region camera registration and static masking", () => {
   test("recovers a translated scene instead of moving fixed strips with pixels", () => {
     const api = loadWaterApi();
     expect(
@@ -103,25 +109,37 @@ describe("water-region camera registration and masks", () => {
     expect(shifted.confidence).toBeGreaterThan(0.3);
   });
 
-  test("finds a thin, coherent line radiating from the ball", () => {
+  test("does not exclude a coherent line merely because it radiates from the ball", () => {
     const api = loadWaterApi();
-    const image = texturedFrame(400, 300);
-    for (let index = 0; index < image.data.length; index += 4) {
-      image.data[index] = 100;
-      image.data[index + 1] = 100;
-      image.data[index + 2] = 100;
-    }
+    const baseline = texturedFrame(400, 300);
+    const withLine = texturedFrame(400, 300);
     for (let x = 213; x <= 300; x++) {
       for (let y = 148; y <= 152; y++) {
-        const index = (y * image.width + x) * 4;
-        image.data[index] = 5;
-        image.data[index + 1] = 5;
-        image.data[index + 2] = 5;
+        const index = (y * withLine.width + x) * 4;
+        withLine.data[index] = 5;
+        withLine.data[index + 1] = 5;
+        withLine.data[index + 2] = 5;
       }
     }
-    const lines = api.detectTetherLines(image, 200, 150, 20);
-    expect(lines.length).toBeGreaterThan(0);
-    expect(Math.abs(lines[0].angle)).toBeLessThan(Math.PI / 18);
+
+    const baselineSample = api
+      .measureFixedWaterRegions(baseline, 2, 200, 150, 20, 0)
+      .find((sample) => sample.regionId === "right" && sample.angleDeg === 0);
+    const lineSample = api
+      .measureFixedWaterRegions(withLine, 3, 200, 150, 20, 0)
+      .find((sample) => sample.regionId === "right" && sample.angleDeg === 0);
+
+    expect(baselineSample).toBeDefined();
+    expect(lineSample).toBeDefined();
+    expect(lineSample).not.toHaveProperty("tetherMaskedFraction");
+    expect(lineSample).not.toHaveProperty("rawBrightness");
+    expect(lineSample).not.toHaveProperty("globalBrightness");
+    expect(lineSample).not.toHaveProperty("edgeEnergy");
+    expect(lineSample).not.toHaveProperty("pixels");
+    expect(lineSample?.usableFraction).toBeCloseTo(
+      baselineSample?.usableFraction ?? 0,
+      6
+    );
   });
 
   test("requires a persistent static contaminant before masking it", () => {

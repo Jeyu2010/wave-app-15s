@@ -68,11 +68,11 @@ import {
   ANALYSIS_FRAME_RATE,
   DIAMETER_MEDIAN_WINDOW_SEC,
   MAX_ANALYSIS_FRAMES,
-  MAX_ANALYZED_DURATION_SEC,
   MEASUREMENT_SEGMENT_SEC,
   MIN_SEGMENT_TRACKING_COVERAGE,
   POSITION_MEDIAN_WINDOW_SEC,
   WATER_STRIP_MIN_DURATION_SEC,
+  analysisFrameLimitForRecording,
   completeSegmentCount,
   measurementTimeBounds,
   samplesForDuration,
@@ -168,15 +168,11 @@ type WaterStripSample = {
   regionId: string;
   angleDeg: number;
   brightness: number;
-  rawBrightness?: number;
-  globalBrightness?: number;
-  edgeEnergy?: number;
   contrast: number;
   usableFraction: number;
   registrationX?: number;
   registrationY?: number;
   registrationConfidence?: number;
-  tetherMaskedFraction?: number;
   staticMaskedFraction?: number;
 };
 
@@ -527,13 +523,9 @@ export default function ProcessingScreen() {
           : 1;
       const hasKnownVideoDuration =
         isFinite(analyzedVideoDurationMs) && analyzedVideoDurationMs > 0;
-      const effectiveMaxFrames =
-        hasKnownVideoDuration
-          ? Math.min(
-              MAX_FRAMES,
-              Math.ceil(analyzedVideoDurationMs / FRAME_INTERVAL_MS)
-            )
-          : MAX_FRAMES;
+      let effectiveMaxFrames = hasKnownVideoDuration
+        ? analysisFrameLimitForRecording(analyzedVideoDurationMs, FPS)
+        : MAX_FRAMES;
       // Do not present MAX_FRAMES as the video's real length when capture
       // metadata is absent. It remains only the safety cap for progress math;
       // the heartbeat gains an exact total from the native reader or once
@@ -586,14 +578,24 @@ export default function ProcessingScreen() {
               const info = await startTimestampedVideoReader(
                 videoUri,
                 FRAME_INTERVAL_MS,
-                MAX_ANALYZED_DURATION_SEC
+                effectiveMaxFrames / FPS
               );
               nativeReaderSessionId = info.sessionId;
               analyzedVideoDurationMs = info.durationMs;
-              expectedFrameCount = Math.min(
-                MAX_FRAMES,
-                Math.max(1, Math.ceil(info.durationMs / FRAME_INTERVAL_MS))
+              const assetFrameLimit = analysisFrameLimitForRecording(
+                info.durationMs,
+                FPS
               );
+              if (assetFrameLimit > 0) {
+                // The native reader was already bounded by the route/sidecar
+                // duration when one was available, so never expand past that
+                // configured range after inspecting the asset itself.
+                effectiveMaxFrames = Math.min(
+                  effectiveMaxFrames,
+                  assetFrameLimit
+                );
+              }
+              expectedFrameCount = Math.max(1, effectiveMaxFrames);
               sourceFrameRate = info.sourceFrameRate || FPS;
               imageWidth = info.width;
               imageHeight = info.height;
@@ -625,7 +627,12 @@ export default function ProcessingScreen() {
                     batchMs
                   );
                 }
+                let reachedFrameLimit = false;
                 for (const frame of batch.frames) {
+                  if (frame.frameIndex >= effectiveMaxFrames) {
+                    reachedFrameLimit = true;
+                    continue;
+                  }
                   ownedTempUrisRef.current.add(frame.uri);
                   focalThumbnailUri ??= frame.uri;
                   extracted.push({
@@ -634,7 +641,10 @@ export default function ProcessingScreen() {
                     timeSec: frame.timestampSec,
                   });
                 }
-                done = batch.done;
+                done =
+                  batch.done ||
+                  reachedFrameLimit ||
+                  extracted.length >= effectiveMaxFrames;
                 notifyFrames();
               }
               return;
@@ -1072,15 +1082,11 @@ export default function ProcessingScreen() {
                       regionId: sample.regionId,
                       angleDeg: sample.angleDeg,
                       brightness: sample.brightness,
-                      rawBrightness: sample.rawBrightness,
-                      globalBrightness: sample.globalBrightness,
-                      edgeEnergy: sample.edgeEnergy,
                       contrast: sample.contrast,
                       usableFraction: sample.usableFraction,
                       registrationX: sample.registrationX,
                       registrationY: sample.registrationY,
                       registrationConfidence: sample.registrationConfidence,
-                      tetherMaskedFraction: sample.tetherMaskedFraction,
                       staticMaskedFraction: sample.staticMaskedFraction,
                     });
                   }
@@ -1277,7 +1283,6 @@ export default function ProcessingScreen() {
         focalYPx: Math.round(focalYPx),
         principalPointX: Math.round(cx * 10) / 10,
         principalPointY: Math.round(cy * 10) / 10,
-        focalSource: focalSourceLabel,
         focalSourceCode,
         intrinsicSampleCount:
           captureSidecar.calibration.length > 0
@@ -1495,14 +1500,12 @@ export default function ProcessingScreen() {
       // Drop low-confidence detections before any analysis. Refine fallback
       // frames are deliberately below this cutoff so approximate low-res
       // diameters do not bias distance.
-      const framesAfterTrim = tracking.frames.length;
       const strictConfidenceFrames = tracking.frames.filter(
         (frame) => frame.confidence >= STRICT_MIN_TRACKING_CONFIDENCE
       ).length;
       tracking.frames = tracking.frames.filter(
         (frame) => frame.confidence >= RELAXED_MIN_TRACKING_CONFIDENCE
       );
-      const lowConfidenceRejected = framesAfterTrim - tracking.frames.length;
       if (tracking.frames.length > strictConfidenceFrames) {
         addQualityIssue("relaxed-tracking-confidence");
       }
@@ -1516,7 +1519,6 @@ export default function ProcessingScreen() {
           ? Math.min(imageWidth, imageHeight) *
             MAX_REASONABLE_BALL_DIAMETER_FRAME_RATIO
           : Infinity;
-      const framesAfterConfidence = tracking.frames.length;
       const relaxedSizeFrameCount = tracking.frames.filter(
         (frame) =>
           frame.pixelDiameter >= RELAXED_MIN_BALL_DIAMETER_PX &&
@@ -1530,8 +1532,6 @@ export default function ProcessingScreen() {
       if (relaxedSizeFrameCount > 0) {
         addQualityIssue("relaxed-ball-size");
       }
-      const unreasonableSizeRejected =
-        framesAfterConfidence - tracking.frames.length;
       if (tracking.frames.length === 0) {
         await finishDiagnosticOnly({ issue: "invalid-ball-size" });
         return;
@@ -2390,13 +2390,7 @@ export default function ProcessingScreen() {
           ? finite.reduce((sum, value) => sum + value, 0) / finite.length
           : undefined;
       };
-      const debug = {
-        ...(isFinite(analyzedVideoDurationMs) && analyzedVideoDurationMs > 0
-          ? {
-              recordingDurationSec:
-                Math.round((analyzedVideoDurationMs / 1000) * 10) / 10,
-            }
-          : {}),
+      const resultSpecificDebug = {
         analyzedDurationSec:
           Math.round(
             segments.reduce(
@@ -2405,61 +2399,15 @@ export default function ProcessingScreen() {
               0
             ) * 10
           ) / 10,
-        frameRate: FPS,
-        sourceFrameRate: Math.round(sourceFrameRate * 100) / 100,
-        frameTimestampSource,
-        segmentDurationSec: SEGMENT_SEC,
         segmentCount: segments.length,
-        extractedFrames: extracted.length,
-        detectedFrames,
         usedFrames,
         missingFrames,
         rejectedFrames,
         leftoverFrames,
-        trackingCoverage:
-          extracted.length > 0
-            ? Math.round((detectedFrames / extracted.length) * 1000) / 1000
-            : 0,
-        averageTrackingConfidence:
-          Math.round(averageTrackingConfidence * 1000) / 1000,
-        physicalBallDiameter: ball.diameter,
-        seedDiameterPx:
-          Number.isFinite(ballSeed?.pixelDiameter) && ballSeed!.pixelDiameter! > 0
-            ? Math.round(ballSeed!.pixelDiameter! * 10) / 10
-            : undefined,
-        focalPx: Math.round(focalPx),
-        focalYPx: Math.round(focalYPx),
-        principalPointX: Math.round(cx * 10) / 10,
-        principalPointY: Math.round(cy * 10) / 10,
-        focalSource: focalSourceLabel,
-        focalSourceCode,
-        intrinsicSampleCount:
-          captureSidecar.calibration.length > 0
-            ? captureSidecar.calibration.length
-            : undefined,
-        distortionCorrected:
-          captureSidecar.distortionCorrected ??
-          cameraMetadata?.distortionCorrected,
-        sensorTimingSource:
-          captureSidecar.timingSource ?? cameraMetadata?.sensorTimingSource,
-        captureLens: cameraMetadata?.lensName,
-        captureLensType: cameraMetadata?.lensType,
-        captureFrameRate: cameraMetadata?.frameRate,
-        focusLocked: cameraMetadata?.focusLocked,
-        exposureLocked: cameraMetadata?.exposureLocked,
-        whiteBalanceLocked: cameraMetadata?.whiteBalanceLocked,
         referenceDiameterPx: Math.round(referenceDiameterPx * 10) / 10,
         referencePitchDeg:
           Math.round(referenceSegment.pitchDeg * 10) / 10,
         referenceRollDeg: Math.round(referenceSegment.rollDeg * 10) / 10,
-        acceptedFrames: usedFrames,
-        lowConfidenceRejected: lowConfidenceRejected + unreasonableSizeRejected,
-        sensorSamples:
-          captureSidecar.motion.length > 0
-            ? captureSidecar.motion.length
-            : motionRaw.length,
-        recordingZoomFactor:
-          Math.round(recordingZoomFactor * 100) / 100,
         ...(isFinite(legacyZoomRaw)
           ? {
               recordingZoomPercent: Math.round(
@@ -2511,11 +2459,6 @@ export default function ProcessingScreen() {
                     (sample) => sample.registrationY
                   )
                 ),
-                tetherMaskedFraction: meanOptional(
-                  selectedWaterDiagnosticSamples.map(
-                    (sample) => sample.tetherMaskedFraction
-                  )
-                ),
                 staticMaskedFraction: meanOptional(
                   selectedWaterDiagnosticSamples.map(
                     (sample) => sample.staticMaskedFraction
@@ -2524,7 +2467,6 @@ export default function ProcessingScreen() {
               }
             : null,
         calculationPeriod: Math.round(calculationPeriod * 1000) / 1000,
-        usedAveragePeriod: false,
         periodSelectionMethod: periodResolution.selectionMethod,
         ...(Number.isFinite(periodResolution.differenceRatio)
           ? { periodDifferenceRatio: periodResolution.differenceRatio }
@@ -2535,26 +2477,14 @@ export default function ProcessingScreen() {
           Math.round(referenceSegment.cleanDurationSec * 10) / 10,
         referenceTemporalCoverage:
           Math.round(referenceSegment.temporalCoverage * 1000) / 1000,
-        geometryModel: "sphere-3d-per-frame",
-        kh: Z_S,
-        imageWidth,
-        imageHeight,
-        trackPath: tracking.frames
-          .filter((_, idx) => idx % Math.max(1, Math.floor(tracking.frames.length / 180)) === 0)
-          .map((frame) => ({
-            x: Math.round(frame.x * 10) / 10,
-            y: Math.round(frame.y * 10) / 10,
-            d: Math.round(frame.pixelDiameter * 10) / 10,
-            c: Math.round(frame.confidence * 100) / 100,
-            f: frame.frameIndex,
-          })),
       };
+      const debug = commonDiagnosticDebug(resultSpecificDebug);
       if (periodEvidenceDisagrees) {
         // Contradictory independent period measurements are useful
         // diagnostics, but not sufficient evidence for a defensible depth.
         await finishDiagnosticOnly({
           issue: "period-disagreement",
-          debug,
+          debug: resultSpecificDebug,
         });
         return;
       }

@@ -52,6 +52,34 @@ export function completeSegmentCount(
   );
 }
 
+/**
+ * Number of 20 FPS analysis samples that can contribute to the scheduled
+ * measurements. Once at least one full segment exists, footage after the end
+ * of the last complete segment is intentionally excluded.
+ */
+export function analysisFrameLimitForRecording(
+  durationMs: number,
+  fps: number = ANALYSIS_FRAME_RATE,
+  maxDurationSec: number = MAX_ANALYZED_DURATION_SEC
+): number {
+  if (!Number.isFinite(durationMs) || durationMs <= 0) return 0;
+  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : ANALYSIS_FRAME_RATE;
+  const safeMaxDurationSec =
+    Number.isFinite(maxDurationSec) && maxDurationSec > 0
+      ? maxDurationSec
+      : MAX_ANALYZED_DURATION_SEC;
+  const cappedDurationSec = Math.min(durationMs / 1000, safeMaxDurationSec);
+  const segmentCount = completeSegmentCount(durationMs, safeMaxDurationSec);
+  const analysisEndSec =
+    segmentCount > 0
+      ? measurementTimeBounds(segmentCount - 1).endSec
+      : cappedDurationSec;
+  return Math.min(
+    samplesForDuration(safeMaxDurationSec, safeFps),
+    samplesForDuration(analysisEndSec, safeFps)
+  );
+}
+
 export type MeasurementSchedulePhase = {
   kind: "measurement" | "movement";
   measurementIndex: number;

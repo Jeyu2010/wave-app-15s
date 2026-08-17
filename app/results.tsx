@@ -116,7 +116,6 @@ type MeasurementDebug = {
     registrationX?: number;
     registrationY?: number;
     registrationConfidence?: number;
-    tetherMaskedFraction?: number;
     staticMaskedFraction?: number;
   } | null;
   periodDifferenceRatio?: number;
@@ -366,7 +365,6 @@ function MeasurementDiagnostics({
   const hasPhysics =
     isFiniteNumber(debug.referenceAmplitude) ||
     isFiniteNumber(debug.referenceCleanDurationSec) ||
-    isFiniteNumber(debug.segmentDurationSec) ||
     isFiniteNumber(debug.kh);
   const timestampSource = debug.frameTimestampSource
     ? t(`results.diag_timestamp_${debug.frameTimestampSource}`)
@@ -657,17 +655,6 @@ function MeasurementDiagnostics({
             }
           />
           <DiagnosticRow
-            label={t("results.diag_tether_masked")}
-            value={
-              isFiniteNumber(debug.waterStrip.tetherMaskedFraction)
-                ? `${fmtNum(
-                    debug.waterStrip.tetherMaskedFraction * 100,
-                    1
-                  )}%`
-                : undefined
-            }
-          />
-          <DiagnosticRow
             label={t("results.diag_static_masked")}
             value={
               isFiniteNumber(debug.waterStrip.staticMaskedFraction)
@@ -824,14 +811,6 @@ function MeasurementDiagnostics({
             value={
               isFiniteNumber(debug.referenceAmplitude)
                 ? `${fmtNum(debug.referenceAmplitude, 3)} m`
-                : undefined
-            }
-          />
-          <DiagnosticRow
-            label={t("results.diag_segment_duration")}
-            value={
-              isFiniteNumber(debug.segmentDurationSec)
-                ? `${fmtNum(debug.segmentDurationSec, 0)} s`
                 : undefined
             }
           />

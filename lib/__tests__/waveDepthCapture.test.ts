@@ -56,4 +56,27 @@ describe("WaveDepthCaptureView availability", () => {
     );
     expect(source).not.toContain('"WaveDepth-(UUID().uuidString).mov"');
   });
+
+  test("enforces the supported recording duration in both camera paths", () => {
+    const nativeSource = fs.readFileSync(
+      "ios/myapp/WaveDepthCaptureView.swift",
+      "utf8"
+    );
+    const bridgeSource = fs.readFileSync(
+      "ios/myapp/WaveDepthCameraZoomBridge.m",
+      "utf8"
+    );
+    const recordSource = fs.readFileSync("app/(tabs)/record.tsx", "utf8");
+
+    expect(nativeSource).toContain("movieOutput.maxRecordedDuration = CMTime(");
+    expect(bridgeSource).toContain(
+      "RCT_EXPORT_VIEW_PROPERTY(maximumDurationSec, NSNumber)"
+    );
+    expect(recordSource).toContain(
+      "maximumDurationSec={MAX_ANALYZED_DURATION_SEC}"
+    );
+    expect(recordSource).toContain(
+      "maxDuration: MAX_ANALYZED_DURATION_SEC"
+    );
+  });
 });

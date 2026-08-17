@@ -15,6 +15,7 @@ import type { DeviceMotionMeasurement } from "expo-sensors";
 import * as FileSystem from "expo-file-system/legacy";
 import { useTranslation } from "react-i18next";
 import {
+  MAX_ANALYZED_DURATION_SEC,
   MEASUREMENT_SEGMENT_SEC,
   isRecordingLongEnough,
   measurementScheduleAt,
@@ -228,7 +229,9 @@ export default function RecordScreen() {
     setCaptureStarting(false);
 
     try {
-      const video = await camera.recordAsync();
+      const video = await camera.recordAsync({
+        maxDuration: MAX_ANALYZED_DURATION_SEC,
+      });
       const durationMs = Date.now() - recordStartRef.current;
       const motionUri = useSensors
         ? await stopFallbackMotionCapture()
@@ -443,6 +446,7 @@ export default function RecordScreen() {
           <WaveDepthCaptureView
             style={StyleSheet.absoluteFill}
             zoomFactor={recordingZoomFactor}
+            maximumDurationSec={MAX_ANALYZED_DURATION_SEC}
             recordingRequested={captureRequested}
             onCameraReady={handleCameraReady}
             onRecordingStarted={handleRecordingStarted}

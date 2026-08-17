@@ -822,100 +822,6 @@ function estimateWaterRegistration(
   return state.lastResult;
 }
 
-function pixelLuminance(imageData, x, y) {
-  const ix = Math.round(x);
-  const iy = Math.round(y);
-  if (ix < 0 || iy < 0 || ix >= imageData.width || iy >= imageData.height) {
-    return null;
-  }
-  const index = (iy * imageData.width + ix) * 4;
-  const d = imageData.data;
-  return 0.2126 * d[index] + 0.7152 * d[index + 1] + 0.0722 * d[index + 2];
-}
-
-function detectTetherLines(imageData, ballX, ballY, ballDiameter) {
-  const minDimension = Math.min(imageData.width, imageData.height);
-  const startRadius = Math.max(8, ballDiameter * 0.65);
-  const endRadius = Math.min(
-    minDimension * 0.32,
-    startRadius + Math.max(140, ballDiameter * 9)
-  );
-  const flank = clampValue(ballDiameter * 0.14, 3, 8);
-  const candidates = [];
-  for (let angleDeg = 0; angleDeg < 360; angleDeg += 5) {
-    const theta = angleDeg * Math.PI / 180;
-    const ux = Math.cos(theta);
-    const uy = Math.sin(theta);
-    const vx = -uy;
-    const vy = ux;
-    let signedSum = 0;
-    let absoluteSum = 0;
-    let contrasted = 0;
-    let count = 0;
-    for (let radius = startRadius; radius <= endRadius; radius += 4) {
-      const x = ballX + ux * radius;
-      const y = ballY + uy * radius;
-      const center = pixelLuminance(imageData, x, y);
-      const sideA = pixelLuminance(
-        imageData,
-        x + vx * flank,
-        y + vy * flank
-      );
-      const sideB = pixelLuminance(
-        imageData,
-        x - vx * flank,
-        y - vy * flank
-      );
-      if (center === null || sideA === null || sideB === null) continue;
-      const signed = (sideA + sideB) / 2 - center;
-      signedSum += signed;
-      absoluteSum += Math.abs(signed);
-      if (Math.abs(signed) >= 6) contrasted++;
-      count++;
-    }
-    if (count < 18 || absoluteSum <= 0) continue;
-    const coherence = Math.abs(signedSum) / absoluteSum;
-    const coverage = contrasted / count;
-    const score = absoluteSum / count * coherence * coverage;
-    if (coherence >= 0.55 && coverage >= 0.42 && score >= 3.5) {
-      candidates.push({
-        angle: theta,
-        score: score,
-        start: startRadius,
-        end: endRadius,
-        width: clampValue(ballDiameter * 0.12, 2.5, 8)
-      });
-    }
-  }
-  candidates.sort(function(a, b) { return b.score - a.score; });
-  const selected = [];
-  for (let i = 0; i < candidates.length && selected.length < 2; i++) {
-    const candidate = candidates[i];
-    const separated = selected.every(function(line) {
-      const delta = Math.abs(candidate.angle - line.angle);
-      const wrapped = Math.min(delta, 2 * Math.PI - delta);
-      return wrapped > 20 * Math.PI / 180;
-    });
-    if (separated) selected.push(candidate);
-  }
-  return selected;
-}
-
-function pointNearTether(x, y, ballX, ballY, lines) {
-  const dx = x - ballX;
-  const dy = y - ballY;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const ux = Math.cos(line.angle);
-    const uy = Math.sin(line.angle);
-    const along = dx * ux + dy * uy;
-    if (along < line.start || along > line.end) continue;
-    const across = Math.abs(-dx * uy + dy * ux);
-    if (across <= line.width) return true;
-  }
-  return false;
-}
-
 function updateStaticWaterModel(ballId, key, value, foreignColor, edge) {
   if (!staticWaterModels[ballId]) staticWaterModels[ballId] = {};
   const models = staticWaterModels[ballId];
@@ -1019,12 +925,6 @@ function measureFixedWaterRegions(
     ballDiameter,
     frameIndex
   );
-  const tetherLines = detectTetherLines(
-    imageData,
-    ballX,
-    ballY,
-    ballDiameter
-  );
   const length = clampValue(
     w * WATER_STRIP_LENGTH_RATIO,
     WATER_STRIP_MIN_LENGTH_PX,
@@ -1063,7 +963,6 @@ function measureFixedWaterRegions(
       const vy = ux;
       const pixels = [];
       let attemptedPixels = 0;
-      let tetherMaskedPixels = 0;
 
       for (let s = -length / 2; s <= length / 2; s += 2) {
         for (let n = -thickness / 2; n <= thickness / 2; n += 2) {
@@ -1074,10 +973,6 @@ function measureFixedWaterRegions(
           const dx = x - ballX;
           const dy = y - ballY;
           if (dx * dx + dy * dy <= excludeRadius * excludeRadius) continue;
-          if (pointNearTether(x, y, ballX, ballY, tetherLines)) {
-            tetherMaskedPixels++;
-            continue;
-          }
 
           const i = (y * w + x) * 4;
           const r = d[i];
@@ -1209,16 +1104,11 @@ function measureFixedWaterRegions(
         regionId: region.id,
         angleDeg: angleDeg,
         brightness: normalizedBrightness + 0.2 * edgeEnergy,
-        rawBrightness: rawBrightness,
-        globalBrightness: globalBrightness,
-        edgeEnergy: edgeEnergy,
         contrast: Math.sqrt(sumSq / clean.length),
-        pixels: clean.length,
         usableFraction: usableFraction,
         registrationX: registration.x,
         registrationY: registration.y,
         registrationConfidence: registration.confidence,
-        tetherMaskedFraction: tetherMaskedPixels / attemptedPixels,
         staticMaskedFraction: staticMaskedPixels / attemptedPixels
       });
     }
@@ -1965,16 +1855,11 @@ export async function detectBalls(
       regionId: string;
       angleDeg: number;
       brightness: number;
-      rawBrightness: number;
-      globalBrightness: number;
-      edgeEnergy: number;
       contrast: number;
-      pixels: number;
       usableFraction: number;
       registrationX?: number;
       registrationY?: number;
       registrationConfidence?: number;
-      tetherMaskedFraction?: number;
       staticMaskedFraction?: number;
     }[];
   }[];

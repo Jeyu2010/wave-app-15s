@@ -10,6 +10,7 @@ import {
   POSITION_MEDIAN_WINDOW_SEC,
   TRACK_LOST_TOLERANCE_SEC,
   WATER_STRIP_MIN_DURATION_SEC,
+  analysisFrameLimitForRecording,
   completeSegmentCount,
   isRecordingLongEnough,
   measurementFrameBounds,
@@ -59,6 +60,16 @@ describe("recording validation", () => {
     expect(completeSegmentCount(99_999)).toBe(2);
     expect(completeSegmentCount(100_000)).toBe(3);
     expect(completeSegmentCount(150_000)).toBe(4);
+  });
+
+  test("stops analysis at the last complete scheduled segment", () => {
+    expect(analysisFrameLimitForRecording(29_000, 20)).toBe(580);
+    expect(analysisFrameLimitForRecording(30_000, 20)).toBe(600);
+    expect(analysisFrameLimitForRecording(64_999, 20)).toBe(600);
+    expect(analysisFrameLimitForRecording(65_000, 20)).toBe(1300);
+    expect(analysisFrameLimitForRecording(100_000, 20)).toBe(2000);
+    expect(analysisFrameLimitForRecording(150_000, 20)).toBe(2700);
+    expect(analysisFrameLimitForRecording(NaN, 20)).toBe(0);
   });
 
   test("starts measuring immediately and alternates with five-second moves", () => {

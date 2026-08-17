@@ -32,6 +32,7 @@ RCT_EXTERN_METHOD(closeVideoReader:(NSString *)sessionId
 @interface RCT_EXTERN_MODULE(WaveDepthCaptureViewManager, RCTViewManager)
 
 RCT_EXPORT_VIEW_PROPERTY(zoomFactor, NSNumber)
+RCT_EXPORT_VIEW_PROPERTY(maximumDurationSec, NSNumber)
 RCT_EXPORT_VIEW_PROPERTY(recordingRequested, BOOL)
 RCT_EXPORT_VIEW_PROPERTY(onCameraReady, RCTBubblingEventBlock)
 RCT_EXPORT_VIEW_PROPERTY(onRecordingStarted, RCTBubblingEventBlock)

@@ -1,4 +1,5 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import { withTimeout } from "./asyncTimeout";
 
 export type MeasurementComponentPayload = {
   period: number;
@@ -65,6 +66,7 @@ export type StoredMeasurementResult = {
 };
 
 export const MAX_STORED_RESULTS = 20;
+export const MEASUREMENT_RESULT_STORAGE_TIMEOUT_MS = 3000;
 const STORAGE_INDEX_KEY = "@wave-depth/measurement-results/index-v1";
 const STORAGE_RESULT_PREFIX = "@wave-depth/measurement-results/result-v1/";
 const results = new Map<string, StoredMeasurementResult>();
@@ -84,8 +86,26 @@ function trimMemoryCache(): void {
   }
 }
 
-function enqueuePersistence(operation: () => Promise<void>): Promise<void> {
-  const next = persistenceQueue.then(operation, operation);
+function enqueuePersistence(
+  operation: (isActive: () => boolean) => Promise<void>
+): Promise<void> {
+  const run = () => {
+    let active = true;
+    const operationPromise = Promise.resolve().then(() =>
+      operation(() => active)
+    );
+    return withTimeout(
+      operationPromise,
+      MEASUREMENT_RESULT_STORAGE_TIMEOUT_MS,
+      "Measurement result persistence"
+    ).finally(() => {
+      // Native storage promises cannot be cancelled. Callers check this flag
+      // between writes so an operation that finishes after its timeout cannot
+      // overwrite a newer index.
+      active = false;
+    });
+  };
+  const next = persistenceQueue.then(run, run);
   persistenceQueue = next.catch(() => undefined);
   return next;
 }
@@ -226,16 +246,18 @@ export async function saveMeasurementResult(
 
   // A storage failure must not prevent the current measurement from opening;
   // the in-memory cache above remains available for this app session.
-  await enqueuePersistence(async () => {
+  await enqueuePersistence(async (isActive) => {
     const oldIndex = await readStoredIndex();
+    if (!isActive()) return;
     const newIndex = [...oldIndex.filter((storedId) => storedId !== id), id];
     const evictedIds = newIndex.splice(
       0,
       Math.max(0, newIndex.length - MAX_STORED_RESULTS)
     );
     await AsyncStorage.setItem(storageKey(id), JSON.stringify(validated));
+    if (!isActive()) return;
     await AsyncStorage.setItem(STORAGE_INDEX_KEY, JSON.stringify(newIndex));
-    if (evictedIds.length > 0) {
+    if (isActive() && evictedIds.length > 0) {
       await AsyncStorage.multiRemove(evictedIds.map(storageKey));
     }
   }).catch(() => undefined);
@@ -254,11 +276,19 @@ export async function loadMeasurementResult(
   if (cached) return cached;
 
   try {
-    const raw = await AsyncStorage.getItem(storageKey(id));
+    const raw = await withTimeout(
+      AsyncStorage.getItem(storageKey(id)),
+      MEASUREMENT_RESULT_STORAGE_TIMEOUT_MS,
+      "Measurement result load"
+    );
     if (!raw) return null;
     const validated = validateMeasurementResult(JSON.parse(raw));
     if (!validated) {
-      await AsyncStorage.removeItem(storageKey(id));
+      await withTimeout(
+        AsyncStorage.removeItem(storageKey(id)),
+        MEASUREMENT_RESULT_STORAGE_TIMEOUT_MS,
+        "Invalid measurement result cleanup"
+      );
       return null;
     }
     results.set(id, validated);
@@ -272,11 +302,13 @@ export async function loadMeasurementResult(
 export async function clearMeasurementResultsForTests(): Promise<void> {
   results.clear();
   resultCounter = 0;
-  await enqueuePersistence(async () => {
+  await enqueuePersistence(async (isActive) => {
     const ids = await readStoredIndex();
-    await AsyncStorage.multiRemove([
-      STORAGE_INDEX_KEY,
-      ...ids.map(storageKey),
-    ]);
+    if (isActive()) {
+      await AsyncStorage.multiRemove([
+        STORAGE_INDEX_KEY,
+        ...ids.map(storageKey),
+      ]);
+    }
   }).catch(() => undefined);
 }

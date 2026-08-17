@@ -29,6 +29,7 @@ export type WaveDepthCaptureErrorEvent = {
 export type NativeWaveDepthCaptureProps = {
   style?: StyleProp<ViewStyle>;
   zoomFactor: number;
+  maximumDurationSec: number;
   recordingRequested: boolean;
   onCameraReady?: (
     event: NativeSyntheticEvent<WaveDepthCameraReadyEvent>

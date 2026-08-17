@@ -35,6 +35,8 @@ final class WaveDepthCaptureView: UIView,
     }
   }
 
+  @objc var maximumDurationSec: NSNumber = 150
+
   @objc var recordingRequested = false {
     didSet {
       sessionQueue.async { [weak self] in
@@ -311,6 +313,10 @@ final class WaveDepthCaptureView: UIView,
       let url = FileManager.default.temporaryDirectory
         .appendingPathComponent("WaveDepth-\(UUID().uuidString).mov")
       outputURL = url
+      movieOutput.maxRecordedDuration = CMTime(
+        seconds: max(1, maximumDurationSec.doubleValue),
+        preferredTimescale: 600
+      )
       movieOutput.startRecording(to: url, recordingDelegate: self)
     } catch {
       emitError(error.localizedDescription)

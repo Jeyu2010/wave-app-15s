@@ -16,11 +16,13 @@ jest.mock("@react-native-async-storage/async-storage", () => ({
   },
 }));
 
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import {
   attachReferenceComponentAmplitudes,
   clearMeasurementResultsForTests,
   getMeasurementResult,
   loadMeasurementResult,
+  MEASUREMENT_RESULT_STORAGE_TIMEOUT_MS,
   MAX_STORED_RESULTS,
   saveMeasurementResult,
   type StoredMeasurementResult,
@@ -29,7 +31,31 @@ import {
 
 describe("measurement result store", () => {
   beforeEach(async () => {
+    jest.useRealTimers();
+    (AsyncStorage.getItem as jest.Mock).mockImplementation(
+      async (key: string) => persistedValues.get(key) ?? null
+    );
+    (AsyncStorage.setItem as jest.Mock).mockImplementation(
+      async (key: string, value: string) => {
+        persistedValues.set(key, value);
+      }
+    );
+    (AsyncStorage.removeItem as jest.Mock).mockImplementation(
+      async (key: string) => {
+        persistedValues.delete(key);
+      }
+    );
+    (AsyncStorage.multiRemove as jest.Mock).mockImplementation(
+      async (keys: string[]) => {
+        keys.forEach((key) => persistedValues.delete(key));
+      }
+    );
+    persistedValues.clear();
     await clearMeasurementResultsForTests();
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
   });
 
   test("stores a valid result behind a short identifier", async () => {
@@ -172,5 +198,48 @@ describe("measurement result store", () => {
 
     expect(getMeasurementResult(ids[0])).toBeNull();
     expect(getMeasurementResult(ids.at(-1)!)).not.toBeNull();
+  });
+
+  test("opens the in-memory result when durable storage never settles", async () => {
+    jest.useFakeTimers();
+    (AsyncStorage.setItem as jest.Mock).mockImplementationOnce(
+      () => new Promise<void>(() => undefined)
+    );
+    const result = {
+      T: 5,
+      As: 0.2,
+      points: [{ distance: 0, amplitude: 0.2 }],
+    };
+
+    const pendingSave = saveMeasurementResult(result);
+    await jest.advanceTimersByTimeAsync(
+      MEASUREMENT_RESULT_STORAGE_TIMEOUT_MS
+    );
+    const id = await pendingSave;
+
+    expect(getMeasurementResult(id)).toBe(result);
+
+    // A timed-out native promise must not permanently poison later saves.
+    const nextId = await saveMeasurementResult({
+      ...result,
+      points: [{ distance: 1, amplitude: 0.2 }],
+    });
+    expect([...persistedValues.keys()].some((key) => key.endsWith(nextId))).toBe(
+      true
+    );
+  });
+
+  test("returns from a persisted-result load when storage never settles", async () => {
+    jest.useFakeTimers();
+    (AsyncStorage.getItem as jest.Mock).mockImplementationOnce(
+      () => new Promise<string | null>(() => undefined)
+    );
+
+    const pendingLoad = loadMeasurementResult("missing-after-timeout");
+    await jest.advanceTimersByTimeAsync(
+      MEASUREMENT_RESULT_STORAGE_TIMEOUT_MS
+    );
+
+    await expect(pendingLoad).resolves.toBeNull();
   });
 });
