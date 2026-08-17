@@ -1322,6 +1322,24 @@ export default function ProcessingScreen() {
             : motionRaw.length,
         recordingZoomFactor:
           Math.round(recordingZoomFactor * 100) / 100,
+        // Step 14: kept whole so it can later be compared against each
+        // section's Circling2 profile, even though the tracker no longer uses it.
+        circling1Profile: ball.colorProfile,
+        circling2Profiles: sectionSeeds.map((selection) => ({
+          section: selection.sectionIndex + 1,
+          anchorTimeSec: selection.anchorTimeSec,
+          pixelDiameter: Math.round(selection.pixelDiameter * 10) / 10,
+          colorMean: selection.profile.foregroundColorMean?.map(
+            (value) => Math.round(value)
+          ),
+          luminanceMean:
+            selection.profile.foregroundLuminanceMean !== undefined
+              ? Math.round(selection.profile.foregroundLuminanceMean)
+              : undefined,
+          huePeak: selection.profile.huePeak,
+          satRange: selection.profile.measuredSatRange,
+          valRange: selection.profile.measuredValRange,
+        })),
         geometryModel: "sphere-3d-per-frame",
         kh: Z_S,
         imageWidth,
@@ -1567,7 +1585,14 @@ export default function ProcessingScreen() {
             : (tracking.frames[tracking.frames.length - 1].timeSec +
                 1 / FPS) *
               1000;
-      const numSegments = completeSegmentCount(inferredDurationMs);
+      // Only sections the user anchored with Circling2 can be measured. The
+      // decoder's duration can disagree with the recorder's by a fraction of a
+      // second at a section boundary, so take the smaller of the two counts
+      // rather than trusting either alone.
+      const numSegments = Math.min(
+        completeSegmentCount(inferredDurationMs),
+        sectionSeeds.length
+      );
 
       type AnalysisFrame = TrackingData["frames"][number] & {
         verticalM: number;
