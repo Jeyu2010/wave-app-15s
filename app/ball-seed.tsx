@@ -11,13 +11,25 @@ import {
   View,
 } from "react-native";
 import * as VideoThumbnails from "expo-video-thumbnails";
+import { WebView } from "react-native-webview";
 import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import { useTranslation } from "react-i18next";
-import { seedFrameTimes } from "../constants/measurement";
 import {
   deleteLocalFileQuietly,
   deleteLocalFilesQuietly,
 } from "../lib/fileCleanup";
+import {
+  VISION_ENGINE_HTML,
+  handleVisionMessage,
+  loadImage,
+  sampleColor,
+} from "../lib/visionEngine";
+import {
+  buildCircling2Selection,
+  circling2AnchorPlan,
+  type Circling2Selection,
+} from "../lib/circling2";
+import type { ColorProfile } from "../lib/ballDetector";
 import {
   BALL_CIRCLE_NUDGE_DISPLAY_PX,
   BALL_CIRCLE_RESIZE_DISPLAY_PX,
@@ -48,12 +60,30 @@ export default function BallSeedScreen() {
   const cameraMetadata = params.cameraMetadata as string | undefined;
   const frameUriRef = useRef<string | null>(null);
   const handedOffRef = useRef(false);
-  const frameOptions = useMemo(
-    () => seedFrameTimes(Number(videoDurationMs)),
+  const webviewRef = useRef<WebView>(null);
+
+  // One anchor per complete analysis section: 5 s, then 35 s, 65 s, 95 s and
+  // 125 s as the recording gets longer. Incomplete sections are never offered.
+  const anchors = useMemo(
+    () => circling2AnchorPlan(Number(videoDurationMs)),
     [videoDurationMs]
   );
-  const [frameOptionIndex, setFrameOptionIndex] = useState(0);
-  const selectedFrameTimeMs = frameOptions[frameOptionIndex] ?? frameOptions[0];
+  const [anchorIndex, setAnchorIndex] = useState(0);
+  const anchor = anchors[anchorIndex];
+  const selectedFrameTimeMs = (anchor?.anchorTimeSec ?? 0) * 1000;
+  const isFinalAnchor = anchorIndex >= anchors.length - 1;
+
+  // Circling1 chose the match sensitivity. Every Circling2 profile is built
+  // with the same setting so their matching windows stay comparable.
+  const registeredSensitivity = useMemo((): "low" | "med" | "high" => {
+    try {
+      const parsed: { colorProfile?: ColorProfile }[] =
+        JSON.parse(registeredBalls);
+      return parsed[0]?.colorProfile?.sensitivity ?? "med";
+    } catch {
+      return "med";
+    }
+  }, [registeredBalls]);
 
   const [frame, setFrame] = useState<{
     uri: string;
@@ -65,6 +95,14 @@ export default function BallSeedScreen() {
   const [zoomLevel, setZoomLevel] = useState(MIN_BALL_CIRCLE_ZOOM);
   const [zoomFocus, setZoomFocus] = useState({ x: 0, y: 0 });
   const [error, setError] = useState<string | null>(null);
+  const [engineReady, setEngineReady] = useState(false);
+  const [imageLoaded, setImageLoaded] = useState(false);
+  const [profiling, setProfiling] = useState(false);
+  const [selections, setSelections] = useState<Circling2Selection[]>([]);
+  const selectionsRef = useRef<Circling2Selection[]>([]);
+  useEffect(() => {
+    selectionsRef.current = selections;
+  }, [selections]);
 
   const frameCanvasWidth = Math.max(280, viewportWidth - 24);
   const frameCanvasHeight = Math.min(
@@ -199,6 +237,7 @@ export default function BallSeedScreen() {
     setZoomLevel(MIN_BALL_CIRCLE_ZOOM);
     setZoomFocus({ x: 0, y: 0 });
     setError(null);
+    setImageLoaded(false);
     (async () => {
       try {
         const thumbnail = await VideoThumbnails.getThumbnailAsync(videoUri, {
@@ -217,8 +256,21 @@ export default function BallSeedScreen() {
           height: thumbnail.height ?? 1,
         };
         setFrame(nextFrame);
+        const saved = selectionsRef.current.find(
+          (item) => item.sectionIndex === anchor?.sectionIndex
+        );
         setCircleSelection(
-          createInitialBallCircle(nextFrame.width, nextFrame.height)
+          saved
+            ? clampBallCircle(
+                {
+                  x: saved.normalizedCenterX * nextFrame.width,
+                  y: saved.normalizedCenterY * nextFrame.height,
+                  radius: (saved.normalizedDiameter * nextFrame.width) / 2,
+                },
+                nextFrame.width,
+                nextFrame.height
+              )
+            : createInitialBallCircle(nextFrame.width, nextFrame.height)
         );
         setZoomFocus({ x: nextFrame.width / 2, y: nextFrame.height / 2 });
         if (previousUri && previousUri !== thumbnail.uri) {
@@ -232,7 +284,7 @@ export default function BallSeedScreen() {
     return () => {
       cancelled = true;
     };
-  }, [selectedFrameTimeMs, t, videoUri]);
+  }, [anchor?.sectionIndex, selectedFrameTimeMs, t, videoUri]);
 
   useEffect(() => {
     return () => {
@@ -244,6 +296,35 @@ export default function BallSeedScreen() {
       ]);
     };
   }, [motionUri, videoUri]);
+
+  function onWebViewMsg(event: any) {
+    handleVisionMessage(event);
+    try {
+      if (JSON.parse(event.nativeEvent.data).type === "ready") {
+        setEngineReady(true);
+      }
+    } catch {}
+  }
+
+  // The anchor frame has to be inside the vision engine before its appearance
+  // profile can be sampled. Load it as soon as both the frame and the engine
+  // are available; the circle itself is edited from the React Native image.
+  useEffect(() => {
+    if (!engineReady || !frame) return;
+    let cancelled = false;
+    setImageLoaded(false);
+    (async () => {
+      try {
+        await loadImage(webviewRef, frame.uri);
+        if (!cancelled) setImageLoaded(true);
+      } catch {
+        if (!cancelled) setError(t("ballSeed.error_profile"));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [engineReady, frame, t]);
 
   function handleFrameTap(locationX: number, locationY: number) {
     if (!frame) return;
@@ -308,23 +389,15 @@ export default function BallSeedScreen() {
 
   const seedRadius = circleSelection?.radius ?? 0;
   const validSeedCircle = circleSelection !== null && seedRadius >= 3;
+  const canSubmit =
+    validSeedCircle && imageLoaded && !profiling && anchor !== undefined;
 
-  function continueToProcessing() {
-    if (!frame || !circleSelection || !validSeedCircle) return;
+  function startProcessing(allSelections: Circling2Selection[]) {
     handedOffRef.current = true;
     const navParams: Record<string, string> = {
       videoUri,
       registeredBalls,
-      ballSeed: JSON.stringify({
-        id: 1,
-        x: circleSelection.x,
-        y: circleSelection.y,
-        pixelDiameter: seedRadius * 2,
-        frameWidth: frame.width,
-        frameHeight: frame.height,
-        timeMs: selectedFrameTimeMs,
-        thumbnailUri: frame.uri,
-      }),
+      ballSeeds: JSON.stringify(allSelections),
     };
     if (motionUri) navParams.motionUri = motionUri;
     if (videoDurationMs) navParams.videoDurationMs = videoDurationMs;
@@ -338,6 +411,57 @@ export default function BallSeedScreen() {
     });
   }
 
+  /**
+   * Records PXD2, P2 and the section's appearance profile, then moves on.
+   * The circle is already in anchor-frame pixels because every editor gesture
+   * divides by the viewport scale, so the display zoom never reaches storage.
+   */
+  async function confirmSection() {
+    if (!frame || !circleSelection || !canSubmit || !anchor) return;
+    setProfiling(true);
+    try {
+      const profile = await sampleColor(
+        webviewRef,
+        circleSelection.x,
+        circleSelection.y,
+        seedRadius,
+        registeredSensitivity
+      );
+      if (!profile) {
+        setError(t("ballSeed.error_profile"));
+        return;
+      }
+      const selection = buildCircling2Selection(
+        anchor,
+        circleSelection,
+        frame.width,
+        frame.height,
+        profile
+      );
+      const nextSelections = [
+        ...selections.filter(
+          (item) => item.sectionIndex !== selection.sectionIndex
+        ),
+        selection,
+      ].sort((a, b) => a.sectionIndex - b.sectionIndex);
+      setSelections(nextSelections);
+      if (isFinalAnchor) {
+        startProcessing(nextSelections);
+      } else {
+        setAnchorIndex((index) => index + 1);
+      }
+    } catch {
+      setError(t("ballSeed.error_profile"));
+    } finally {
+      setProfiling(false);
+    }
+  }
+
+  function goToPreviousSection() {
+    if (anchorIndex === 0) return;
+    setAnchorIndex((index) => Math.max(0, index - 1));
+  }
+
   return (
     <View style={styles.container}>
       <Stack.Screen options={{ headerShown: false }} />
@@ -347,6 +471,18 @@ export default function BallSeedScreen() {
           <Text style={styles.backTxt}>{t("ballSeed.back")}</Text>
         </Pressable>
         <Text style={styles.title}>{t("ballSeed.title")}</Text>
+      </View>
+
+      {/* Vision engine, parked offscreen. It only builds the appearance
+          profile for the confirmed circle; the editor uses the plain image. */}
+      <View pointerEvents="none" style={styles.engineHost}>
+        <WebView
+          ref={webviewRef}
+          source={{ html: VISION_ENGINE_HTML }}
+          style={styles.engineWebView}
+          onMessage={onWebViewMsg}
+          javaScriptEnabled
+        />
       </View>
 
       <ScrollView
@@ -360,45 +496,40 @@ export default function BallSeedScreen() {
         <View style={styles.frameControls}>
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={t("ballSeed.previous_frame")}
-            disabled={frameOptionIndex === 0}
-            onPress={() =>
-              setFrameOptionIndex((index) => Math.max(0, index - 1))
-            }
+            accessibilityLabel={t("ballSeed.previous_section")}
+            disabled={anchorIndex === 0 || profiling}
+            onPress={goToPreviousSection}
             style={[
               styles.frameControlBtn,
-              frameOptionIndex === 0 && styles.frameControlBtnDisabled,
+              (anchorIndex === 0 || profiling) &&
+                styles.frameControlBtnDisabled,
             ]}
           >
             <Text style={styles.frameControlTxt}>−</Text>
           </Pressable>
-          <Text style={styles.frameTimeTxt}>
-            {t("ballSeed.frame_time", {
-              seconds: (selectedFrameTimeMs / 1000).toFixed(1),
-            })}
-          </Text>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={t("ballSeed.next_frame")}
-            disabled={frameOptionIndex >= frameOptions.length - 1}
-            onPress={() =>
-              setFrameOptionIndex((index) =>
-                Math.min(frameOptions.length - 1, index + 1)
-              )
-            }
-            style={[
-              styles.frameControlBtn,
-              frameOptionIndex >= frameOptions.length - 1 &&
-                styles.frameControlBtnDisabled,
-            ]}
-          >
-            <Text style={styles.frameControlTxt}>+</Text>
-          </Pressable>
+          <View style={styles.sectionLabel}>
+            <Text style={styles.sectionProgressTxt}>
+              {t("ballSeed.section_progress", {
+                current: anchorIndex + 1,
+                total: anchors.length,
+              })}
+            </Text>
+            <Text style={styles.frameTimeTxt}>
+              {t("ballSeed.frame_time", {
+                seconds: (selectedFrameTimeMs / 1000).toFixed(1),
+              })}
+            </Text>
+          </View>
+          <View style={styles.frameControlSpacer} />
         </View>
+
+        {anchors.length === 0 && (
+          <Text style={styles.error}>{t("ballSeed.error_load")}</Text>
+        )}
 
         {error && <Text style={styles.error}>{error}</Text>}
 
-        {!frame && !error && (
+        {!frame && !error && anchors.length > 0 && (
           <View style={styles.loadingWrap}>
             <ActivityIndicator color="#4fc3f7" size="large" />
             <Text style={styles.loadingTxt}>{t("ballSeed.loading")}</Text>
@@ -579,14 +710,19 @@ export default function BallSeedScreen() {
 
             <Pressable
               accessibilityRole="button"
-              onPress={continueToProcessing}
-              disabled={!validSeedCircle}
-              style={[
-                styles.nextBtn,
-                !validSeedCircle && styles.nextBtnDisabled,
-              ]}
+              onPress={confirmSection}
+              disabled={!canSubmit}
+              style={[styles.nextBtn, !canSubmit && styles.nextBtnDisabled]}
             >
-              <Text style={styles.nextTxt}>{t("ballSeed.use_circle")}</Text>
+              {profiling ? (
+                <ActivityIndicator color="#08111d" />
+              ) : (
+                <Text style={styles.nextTxt}>
+                  {isFinalAnchor
+                    ? t("ballSeed.use_circle")
+                    : t("ballSeed.next_section")}
+                </Text>
+              )}
             </Pressable>
           </>
         )}
@@ -656,12 +792,37 @@ const styles = StyleSheet.create({
     fontSize: 20,
     lineHeight: 22,
   },
+  frameControlSpacer: {
+    width: 36,
+  },
+  sectionLabel: {
+    minWidth: 160,
+    alignItems: "center",
+  },
+  sectionProgressTxt: {
+    color: "#e8f0fe",
+    fontSize: 14,
+    fontWeight: "700",
+  },
   frameTimeTxt: {
     minWidth: 120,
     textAlign: "center",
     color: "#c8d6e5",
     fontSize: 12,
     fontVariant: ["tabular-nums"],
+  },
+  engineHost: {
+    position: "absolute",
+    left: -10000,
+    top: -10000,
+    width: 1,
+    height: 1,
+    opacity: 0,
+  },
+  engineWebView: {
+    width: 1,
+    height: 1,
+    backgroundColor: "transparent",
   },
   zoomControls: {
     flexDirection: "row",

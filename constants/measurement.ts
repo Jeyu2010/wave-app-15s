@@ -1,24 +1,43 @@
-export const MEASUREMENT_SEGMENT_SEC = 30;
-export const BALL_MOVEMENT_SEC = 5;
-export const MEASUREMENT_CYCLE_SEC =
-  MEASUREMENT_SEGMENT_SEC + BALL_MOVEMENT_SEC;
-export const MIN_RECORDING_DURATION_MS = MEASUREMENT_SEGMENT_SEC * 1000;
+/**
+ * Recording schedule.
+ *
+ * Every cycle is an anchor/gap period followed by an analysis section. The gap
+ * comes first, so the recording reads:
+ *
+ *   0–5 gap | 5–30 analysis | 30–35 gap | 35–60 analysis | 60–65 gap |
+ *   65–90 analysis | 90–95 gap | 95–120 analysis | 120–125 gap | 125–150 analysis
+ *
+ * The frame at the end of each gap (5, 35, 65, 95, 125 s) is that section's
+ * Circling2 anchor. Recording force-stops at 150 s, which is exactly five
+ * complete sections.
+ */
+export const SECTION_GAP_SEC = 5;
+export const ANALYSIS_SECTION_SEC = 25;
+export const MEASUREMENT_CYCLE_SEC = SECTION_GAP_SEC + ANALYSIS_SECTION_SEC;
+/** A section is only usable once its full analysis window has been recorded. */
+export const FIRST_SECTION_END_SEC = SECTION_GAP_SEC + ANALYSIS_SECTION_SEC;
+export const MIN_RECORDING_DURATION_SEC = FIRST_SECTION_END_SEC;
+export const MIN_RECORDING_DURATION_MS = MIN_RECORDING_DURATION_SEC * 1000;
 export const ANALYSIS_FRAME_INTERVAL_MS = 50;
 export const ANALYSIS_FRAME_RATE = 1000 / ANALYSIS_FRAME_INTERVAL_MS;
 export const MAX_ANALYZED_DURATION_SEC = 150;
+export const MAX_ANALYSIS_SECTIONS = Math.floor(
+  (MAX_ANALYZED_DURATION_SEC - FIRST_SECTION_END_SEC) / MEASUREMENT_CYCLE_SEC
+) + 1;
 export const MAX_ANALYSIS_FRAMES =
   ANALYSIS_FRAME_RATE * MAX_ANALYZED_DURATION_SEC;
 
 // Tracking thresholds are expressed in real time so a future FPS change
 // cannot silently make detection more or less strict.
 export const WATER_STRIP_MIN_DURATION_SEC = 3;
-export const TRACK_LOST_TOLERANCE_SEC = 0.5;
 export const POSITION_MEDIAN_WINDOW_SEC = 0.25;
 export const DIAMETER_MEDIAN_WINDOW_SEC = 0.45;
 export const MIN_SEGMENT_TRACKING_COVERAGE = 0.3;
-export const SEED_FRAME_START_MS = 500;
-export const SEED_FRAME_STEP_MS = 500;
-export const SEED_FRAME_END_MS = 5000;
+/**
+ * Width of the water-measurement ROI as a fraction of the frame width. Shared
+ * so the recording guide box and the analysis ROI cannot drift apart.
+ */
+export const WATER_ROI_WIDTH_RATIO = 1 / 5;
 
 export function samplesForDuration(
   durationSec: number,
@@ -29,26 +48,43 @@ export function samplesForDuration(
   return Math.max(1, Math.ceil(durationSec * fps));
 }
 
-export function oddWindowSamples(
-  durationSec: number,
-  fps: number = ANALYSIS_FRAME_RATE
-): number {
-  const rounded = Math.max(1, Math.round(durationSec * fps));
-  return rounded % 2 === 0 ? rounded + 1 : rounded;
-}
-
+/**
+ * Number of analysis sections whose full 25-second window was recorded.
+ * A section that the recording cut short is ignored entirely.
+ */
 export function completeSegmentCount(
   durationMs: number,
   maxDurationSec: number = MAX_ANALYZED_DURATION_SEC
 ): number {
   if (!Number.isFinite(durationMs) || durationMs <= 0) return 0;
   const cappedDurationSec = Math.min(durationMs / 1000, maxDurationSec);
-  if (cappedDurationSec < MEASUREMENT_SEGMENT_SEC) return 0;
-  return (
+  if (cappedDurationSec < FIRST_SECTION_END_SEC) return 0;
+  return Math.min(
+    MAX_ANALYSIS_SECTIONS,
     1 +
-    Math.floor(
-      (cappedDurationSec - MEASUREMENT_SEGMENT_SEC) / MEASUREMENT_CYCLE_SEC
-    )
+      Math.floor(
+        (cappedDurationSec - FIRST_SECTION_END_SEC) / MEASUREMENT_CYCLE_SEC
+      )
+  );
+}
+
+/** Circling2 anchor time for one section: 5, 35, 65, 95, 125 s. */
+export function sectionAnchorTimeSec(sectionIndex: number): number {
+  const safeIndex =
+    Number.isFinite(sectionIndex) && sectionIndex > 0
+      ? Math.floor(sectionIndex)
+      : 0;
+  return SECTION_GAP_SEC + safeIndex * MEASUREMENT_CYCLE_SEC;
+}
+
+/** Anchor times for every complete section, in chronological order. */
+export function sectionAnchorTimesSec(sectionCount: number): number[] {
+  const safeCount =
+    Number.isFinite(sectionCount) && sectionCount > 0
+      ? Math.min(MAX_ANALYSIS_SECTIONS, Math.floor(sectionCount))
+      : 0;
+  return Array.from({ length: safeCount }, (_unused, index) =>
+    sectionAnchorTimeSec(index)
   );
 }
 
@@ -87,8 +123,9 @@ export type MeasurementSchedulePhase = {
 };
 
 /**
- * Returns the active recording phase. The first measurement starts at t=0;
- * there is deliberately no settling interval.
+ * Returns the active recording phase. Every cycle opens with the five-second
+ * anchor/gap, so the recording begins in the "movement" phase and the first
+ * analysis section does not start until t=5 s.
  */
 export function measurementScheduleAt(
   elapsedSec: number
@@ -100,70 +137,28 @@ export function measurementScheduleAt(
   );
   const cycleOffsetSec =
     safeElapsedSec - measurementIndex * MEASUREMENT_CYCLE_SEC;
-  const isMeasurement = cycleOffsetSec < MEASUREMENT_SEGMENT_SEC;
-  const phaseEndSec = isMeasurement
-    ? MEASUREMENT_SEGMENT_SEC
-    : MEASUREMENT_CYCLE_SEC;
+  const isGap = cycleOffsetSec < SECTION_GAP_SEC;
+  const phaseEndSec = isGap ? SECTION_GAP_SEC : MEASUREMENT_CYCLE_SEC;
 
   return {
-    kind: isMeasurement ? "measurement" : "movement",
+    kind: isGap ? "movement" : "measurement",
     measurementIndex,
     secondsRemaining: Math.max(1, Math.ceil(phaseEndSec - cycleOffsetSec)),
   };
 }
 
-/** Frame bounds are [startFrame, endFrame), excluding the movement interval. */
-export function measurementFrameBounds(
-  measurementIndex: number,
-  fps: number = ANALYSIS_FRAME_RATE
-): { startFrame: number; endFrame: number } {
-  const safeIndex =
-    Number.isFinite(measurementIndex) && measurementIndex > 0
-      ? Math.floor(measurementIndex)
-      : 0;
-  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : ANALYSIS_FRAME_RATE;
-  const startFrame = Math.round(
-    safeIndex * MEASUREMENT_CYCLE_SEC * safeFps
-  );
-  return {
-    startFrame,
-    endFrame: startFrame + Math.round(MEASUREMENT_SEGMENT_SEC * safeFps),
-  };
-}
-
-/** Time bounds are [startSec, endSec), excluding the movement interval. */
+/**
+ * Time bounds are [startSec, endSec), excluding the anchor/gap interval.
+ * startSec is also the section's Circling2 anchor time.
+ */
 export function measurementTimeBounds(
   measurementIndex: number
 ): { startSec: number; endSec: number } {
-  const safeIndex =
-    Number.isFinite(measurementIndex) && measurementIndex > 0
-      ? Math.floor(measurementIndex)
-      : 0;
-  const startSec = safeIndex * MEASUREMENT_CYCLE_SEC;
+  const startSec = sectionAnchorTimeSec(measurementIndex);
   return {
     startSec,
-    endSec: startSec + MEASUREMENT_SEGMENT_SEC,
+    endSec: startSec + ANALYSIS_SECTION_SEC,
   };
-}
-
-export function seedFrameTimes(durationMs: number): number[] {
-  const safeDurationMs =
-    Number.isFinite(durationMs) && durationMs > 0
-      ? durationMs
-      : SEED_FRAME_END_MS + SEED_FRAME_STEP_MS;
-  const latestMs = Math.min(
-    SEED_FRAME_END_MS,
-    Math.max(0, safeDurationMs - SEED_FRAME_STEP_MS)
-  );
-  const times: number[] = [];
-  for (
-    let timeMs = SEED_FRAME_START_MS;
-    timeMs <= latestMs;
-    timeMs += SEED_FRAME_STEP_MS
-  ) {
-    times.push(timeMs);
-  }
-  return times.length > 0 ? times : [0];
 }
 
 export function isRecordingLongEnough(durationMs: number): boolean {

@@ -16,7 +16,8 @@ import * as FileSystem from "expo-file-system/legacy";
 import { useTranslation } from "react-i18next";
 import {
   MAX_ANALYZED_DURATION_SEC,
-  MEASUREMENT_SEGMENT_SEC,
+  MIN_RECORDING_DURATION_SEC,
+  WATER_ROI_WIDTH_RATIO,
   isRecordingLongEnough,
   measurementScheduleAt,
 } from "../../constants/measurement";
@@ -196,7 +197,7 @@ export default function RecordScreen() {
       Alert.alert(
         t("record.recording_too_short_title"),
         t("record.recording_too_short_msg", {
-          seconds: MEASUREMENT_SEGMENT_SEC,
+          seconds: MIN_RECORDING_DURATION_SEC,
         })
       );
       void deleteLocalFilesQuietly([uri, motionUri]);
@@ -469,6 +470,23 @@ export default function RecordScreen() {
           />
         )}
 
+        {/* Water-measurement guide. The real ROI is centred on the Circling2
+            anchor, which is only chosen after recording, so this shows the
+            same size and 2x2 split at frame centre: keep the ball in here and
+            the four water cells will have clean water around it. */}
+        <View pointerEvents="none" style={styles.waterGuideLayer}>
+          <View style={styles.waterGuide}>
+            <View style={styles.waterGuideRow}>
+              <View style={[styles.waterGuideCell, styles.waterGuideCellRight]} />
+              <View style={styles.waterGuideCell} />
+            </View>
+            <View style={[styles.waterGuideRow, styles.waterGuideRowBottom]}>
+              <View style={[styles.waterGuideCell, styles.waterGuideCellRight]} />
+              <View style={styles.waterGuideCell} />
+            </View>
+          </View>
+        </View>
+
         <View style={styles.topBar}>
           <Text style={styles.instruction}>
             {isRecording
@@ -620,6 +638,34 @@ const styles = StyleSheet.create({
     color: "#0a0e17",
     fontSize: 16,
     fontWeight: "700",
+  },
+  waterGuideLayer: {
+    ...StyleSheet.absoluteFillObject,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  waterGuide: {
+    // Matches the analysis ROI: one fifth of the frame wide, square.
+    width: `${WATER_ROI_WIDTH_RATIO * 100}%` as `${number}%`,
+    aspectRatio: 1,
+    borderWidth: 1.5,
+    borderColor: "rgba(79,195,247,0.85)",
+    borderRadius: 2,
+  },
+  waterGuideRow: {
+    flex: 1,
+    flexDirection: "row",
+  },
+  waterGuideRowBottom: {
+    borderTopWidth: 1,
+    borderTopColor: "rgba(79,195,247,0.55)",
+  },
+  waterGuideCell: {
+    flex: 1,
+  },
+  waterGuideCellRight: {
+    borderRightWidth: 1,
+    borderRightColor: "rgba(79,195,247,0.55)",
   },
   topBar: {
     paddingTop: 60,

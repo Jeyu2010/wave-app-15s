@@ -101,28 +101,59 @@ type MeasurementDebug = {
     }[];
   };
   calculationPeriod?: number;
-  usedAveragePeriod?: boolean;
-  periodSelectionMethod?: "ball" | "water" | "shared";
-  waterStrip?: {
-    angleDeg: number;
+  periodConsensus?: {
     period: number;
+    spread: number;
+    accepted: { source: string; period: number; strength: number }[];
+    rejected: {
+      source: string;
+      period: number;
+      reason: "harmonic" | "incompatible";
+      ratio: number;
+    }[];
+  };
+  periodBySection?: {
+    section: number;
+    period: number | null;
+    accepted: number;
+    rejected: number;
+  }[];
+  waterStrip?: {
+    cells: number;
+    periods: number[];
     confidence: number;
-    cycleCount?: number;
     samples: number;
     usableFraction?: number;
-    regionId?: string;
-    supportingRegions?: number;
-    periodUncertaintySec?: number;
-    registrationX?: number;
-    registrationY?: number;
-    registrationConfidence?: number;
-    staticMaskedFraction?: number;
+    baselineLuminance?: number;
+    chromaDistance?: number;
+    chromaStableFraction?: number;
   } | null;
   periodDifferenceRatio?: number;
   periodAgreementLimit?: number;
   referenceAmplitude?: number;
   referenceCleanDurationSec?: number;
   referenceTemporalCoverage?: number;
+  sectionScales?: {
+    section: number;
+    rangeM: number;
+    anchorDiameterPx: number;
+    metresPerPixel: number;
+    amplitudePx: number;
+    amplitudeCm: number;
+    pitchDeg: number;
+    rollDeg: number;
+  }[];
+  waterCellsBySection?: {
+    section: number;
+    cells: number;
+    periods: number[];
+  }[];
+  circling2AnchorsSec?: number[];
+  circling2Sections?: number;
+  amplitudeModel?: string;
+  rangeModel?: string;
+  waterRoiModel?: string;
+  stoppedAt?: string;
   geometryModel?: string;
   kh?: number;
   imageWidth?: number;
@@ -153,6 +184,17 @@ function DiagnosticRow({ label, value }: { label: string; value?: string }) {
     <View style={styles.debugRow}>
       <Text style={styles.debugLabel}>{label}</Text>
       <Text style={styles.debugValue}>{value}</Text>
+    </View>
+  );
+}
+
+function SectionRow({ label, value }: { label: string; value?: string }) {
+  return (
+    <View style={styles.sectionRow}>
+      <Text style={styles.sectionRowLabel}>{label}</Text>
+      <Text style={styles.sectionRowValue}>
+        {value ?? "\u2014"}
+      </Text>
     </View>
   );
 }
@@ -369,23 +411,25 @@ function MeasurementDiagnostics({
   const timestampSource = debug.frameTimestampSource
     ? t(`results.diag_timestamp_${debug.frameTimestampSource}`)
     : undefined;
-  const periodSelection = debug.periodSelectionMethod
-    ? t(`results.period_method_${debug.periodSelectionMethod}`)
-    : undefined;
-  const waterRegion = (() => {
-    switch (debug.waterStrip?.regionId) {
-      case "left":
-        return t("results.diag_strip_region_left");
-      case "right":
-        return t("results.diag_strip_region_right");
-      case "upper":
-        return t("results.diag_strip_region_upper");
-      case "lower":
-        return t("results.diag_strip_region_lower");
-      default:
-        return debug.waterStrip?.regionId;
-    }
-  })();
+  const consensusAcceptedText = (debug.periodConsensus?.accepted ?? [])
+    .map((estimate) =>
+      t("results.diag_consensus_accepted_value", {
+        source: estimate.source,
+        period: fmtNum(estimate.period, 2),
+        strength: fmtNum(estimate.strength * 100, 0),
+      })
+    )
+    .join("\n");
+  const consensusRejectedText = (debug.periodConsensus?.rejected ?? [])
+    .map((estimate) =>
+      t("results.diag_consensus_rejected_value", {
+        source: estimate.source,
+        period: fmtNum(estimate.period, 2),
+        reason: t(`results.diag_consensus_reason_${estimate.reason}`),
+        ratio: fmtNum(estimate.ratio, 2),
+      })
+    )
+    .join("\n");
   const sensorTiming =
     debug.sensorTimingSource === "capture-host-clock"
       ? t("results.diag_sensor_timing_capture")
@@ -577,8 +621,20 @@ function MeasurementDiagnostics({
             }
           />
           <DiagnosticRow
-            label={t("results.diag_period_selection")}
-            value={periodSelection}
+            label={t("results.diag_consensus_accepted")}
+            value={consensusAcceptedText || undefined}
+          />
+          <DiagnosticRow
+            label={t("results.diag_consensus_rejected")}
+            value={consensusRejectedText || undefined}
+          />
+          <DiagnosticRow
+            label={t("results.diag_consensus_spread")}
+            value={
+              isFiniteNumber(debug.periodConsensus?.spread)
+                ? `${fmtNum(debug.periodConsensus.spread * 100, 1)}%`
+                : undefined
+            }
           />
           <DiagnosticRow
             label={t("results.diag_alternatives")}
@@ -590,36 +646,26 @@ function MeasurementDiagnostics({
       {hasWaterStrip && debug.waterStrip && (
         <DiagnosticSection title={t("results.diag_section_water_strip")}>
           <DiagnosticRow
-            label={t("results.diag_strip_angle")}
-            value={`${fmtNum(debug.waterStrip.angleDeg, 0)}°`}
-          />
-          <DiagnosticRow
-            label={t("results.diag_strip_region")}
-            value={waterRegion}
-          />
-          <DiagnosticRow
-            label={t("results.diag_supporting_regions")}
+            label={t("results.diag_water_cells")}
             value={
-              isFiniteNumber(debug.waterStrip.supportingRegions)
-                ? fmtInt(debug.waterStrip.supportingRegions)
+              isFiniteNumber(debug.waterStrip.cells)
+                ? fmtInt(debug.waterStrip.cells)
                 : undefined
             }
           />
           <DiagnosticRow
-            label={t("results.diag_strip_period")}
-            value={`${fmtNum(debug.waterStrip.period, 2)} s`}
+            label={t("results.diag_water_cell_periods")}
+            value={
+              debug.waterStrip.periods && debug.waterStrip.periods.length > 0
+                ? debug.waterStrip.periods
+                    .map((period) => `${fmtNum(period, 2)} s`)
+                    .join(", ")
+                : undefined
+            }
           />
           <DiagnosticRow
             label={t("results.diag_strip_confidence")}
             value={`${fmtNum(debug.waterStrip.confidence * 100, 0)}%`}
-          />
-          <DiagnosticRow
-            label={t("results.diag_strip_cycles")}
-            value={
-              isFiniteNumber(debug.waterStrip.cycleCount)
-                ? fmtInt(debug.waterStrip.cycleCount)
-                : undefined
-            }
           />
           <DiagnosticRow
             label={t("results.diag_strip_samples")}
@@ -638,29 +684,20 @@ function MeasurementDiagnostics({
             }
           />
           <DiagnosticRow
-            label={t("results.diag_strip_registration")}
+            label={t("results.diag_water_baseline")}
             value={
-              isFiniteNumber(debug.waterStrip.registrationX) &&
-              isFiniteNumber(debug.waterStrip.registrationY) &&
-              isFiniteNumber(debug.waterStrip.registrationConfidence)
-                ? t("results.diag_strip_registration_value", {
-                    x: fmtNum(debug.waterStrip.registrationX, 1),
-                    y: fmtNum(debug.waterStrip.registrationY, 1),
-                    confidence: fmtNum(
-                      debug.waterStrip.registrationConfidence * 100,
-                      0
-                    ),
-                  })
+              isFiniteNumber(debug.waterStrip.baselineLuminance)
+                ? fmtNum(debug.waterStrip.baselineLuminance, 0)
                 : undefined
             }
           />
           <DiagnosticRow
-            label={t("results.diag_static_masked")}
+            label={t("results.diag_water_color_stability")}
             value={
-              isFiniteNumber(debug.waterStrip.staticMaskedFraction)
+              isFiniteNumber(debug.waterStrip.chromaStableFraction)
                 ? `${fmtNum(
-                    debug.waterStrip.staticMaskedFraction * 100,
-                    1
+                    debug.waterStrip.chromaStableFraction * 100,
+                    0
                   )}%`
                 : undefined
             }
@@ -1006,107 +1043,74 @@ export default function ResultsScreen() {
   const Tconf = measurement.Tconf ?? NaN;
   const points: MeasurementPoint[] = measurement.points;
   const debug = (measurement.debug ?? null) as MeasurementDebug | null;
-  const analysisStatus = measurement.analysisStatus ?? "complete";
-  const qualityIssues = measurement.qualityIssues ?? [];
-  const issueText = qualityIssues
-    .map((issue) =>
-      t(`results.quality_issue_${issue.replace(/-/g, "_")}`)
-    )
-    .map((issue) => `• ${issue}`)
-    .join("\n");
-
   // Compute depths. New recordings carry locked spectral components; old
   // payloads fall back to the single-period path.
-  const results = (analysisStatus === "diagnostic-only" ? [] : points)
+  // One agreed period drives every section, so each point is a single
+  // amplitude compared against the reference amplitude.
+  const results = points
     .map((pt) => {
-      const componentDepths = (pt.components ?? [])
-        .map((component) => {
-          const referenceAmplitude =
-            component.refAmplitude ?? As;
-          if (!isPositiveFiniteNumber(referenceAmplitude)) return null;
-          try {
-            const depth = computeDepth(
-              component.period,
-              referenceAmplitude,
-              component.amplitude
-            );
-            return {
-              depth,
-              period: component.period,
-              weight: Math.max(0.001, component.weight ?? 1),
-            };
-          } catch {
-            return null;
-          }
-        })
-        .filter(
-          (
-            item
-          ): item is { depth: number; period: number; weight: number } =>
-            item !== null && isFinite(item.depth)
-        );
-
-      if (componentDepths.length > 0) {
-        const depth = weightedMedian(
-          componentDepths.map((item) => ({
-            value: item.depth,
-            weight: item.weight,
-          }))
-        );
-        const minDepth = Math.min(...componentDepths.map((item) => item.depth));
-        const maxDepth = Math.max(...componentDepths.map((item) => item.depth));
-        const disagreement =
-          componentDepths.length > 1 && depth > 0
-            ? (maxDepth - minDepth) / depth
-            : 0;
-        return {
-          distance: pt.distance,
-          amplitude: pt.amplitude,
-          period: pt.period ?? componentDepths[0].period,
-          depth: Math.round(depth * 100) / 100,
-          mixed: disagreement > 0.35,
-        };
-      }
-
       const tForSeg = pt.period ?? T;
       if (!isPositiveFiniteNumber(tForSeg) || !isPositiveFiniteNumber(As)) {
         return {
+          section: pt.section,
           distance: pt.distance,
+          rangeM: pt.rangeM,
           amplitude: pt.amplitude,
           period: isPositiveFiniteNumber(tForSeg) ? tForSeg : NaN,
           depth: NaN,
-          mixed: false,
         };
       }
       try {
         const depth = computeDepth(tForSeg, As, pt.amplitude);
         return {
+          section: pt.section,
           distance: pt.distance,
+          rangeM: pt.rangeM,
           amplitude: pt.amplitude,
           period: tForSeg,
           depth: Math.round(depth * 100) / 100,
-          mixed: false,
         };
       } catch {
         return {
+          section: pt.section,
           distance: pt.distance,
+          rangeM: pt.rangeM,
           amplitude: pt.amplitude,
           period: tForSeg,
           depth: NaN,
-          mixed: false,
         };
       }
     })
     .sort((a, b) => a.distance - b.distance);
 
+  // Everything measured for one analysis section, gathered in one place.
+  const sectionRows = results
+    .map((row, index) => {
+      const section = row.section ?? index + 1;
+      const scale = debug?.sectionScales?.find(
+        (item) => item.section === section
+      );
+      const water = debug?.waterCellsBySection?.find(
+        (item) => item.section === section
+      );
+      const anchorSec = debug?.circling2AnchorsSec?.[section - 1];
+      return {
+        ...row,
+        section,
+        anchorSec,
+        scale,
+        waterPeriods: water?.periods ?? [],
+        amplitudeRatio:
+          As !== undefined && As > 0 ? row.amplitude / As : undefined,
+      };
+    })
+    .sort((a, b) => a.section - b.section);
+  const referenceSection = sectionRows[0]?.section;
+
   // Find max depth for the simple chart
   const validResults = results.filter((r) => !isNaN(r.depth));
-  const effectiveAnalysisStatus =
-    analysisStatus === "diagnostic-only" || validResults.length === 0
-      ? "diagnostic-only"
-      : analysisStatus;
   const confBadge =
-    effectiveAnalysisStatus !== "diagnostic-only" && isFiniteNumber(Tconf)
+    validResults.length > 0 && isFiniteNumber(Tconf)
       ? Tconf >= 0.7
         ? { label: t("results.conf_high"), color: "#1D9E75" }
         : Tconf >= 0.4
@@ -1117,7 +1121,6 @@ export default function ResultsScreen() {
     validResults.length > 0
       ? Math.max(...validResults.map((r) => r.depth))
       : 1;
-  const mixedCount = results.filter((r) => r.mixed).length;
 
   return (
     <ScrollView style={styles.container}>
@@ -1128,9 +1131,7 @@ export default function ResultsScreen() {
       <Text style={styles.title}>{t("results.title")}</Text>
       <View style={styles.subtitleRow}>
         <Text style={styles.subtitle}>
-          {effectiveAnalysisStatus !== "diagnostic-only" &&
-          T !== undefined &&
-          As !== undefined
+          {T !== undefined && As !== undefined && validResults.length > 0
             ? t("results.subtitle", { T, As, count: validResults.length })
             : t("results.diagnostic_subtitle")}
         </Text>
@@ -1148,161 +1149,158 @@ export default function ResultsScreen() {
         )}
       </View>
 
-      {effectiveAnalysisStatus !== "complete" && (
-        <View style={styles.warningCard}>
-          <Text style={styles.warningTitle}>
-            {effectiveAnalysisStatus === "diagnostic-only"
-              ? t("results.diagnostic_only_title")
-              : t("results.low_quality_title")}
-          </Text>
-          <Text style={styles.warningText}>
-            {effectiveAnalysisStatus === "diagnostic-only"
-              ? t("results.diagnostic_only_body")
-              : t("results.low_quality_body")}
-            {issueText.length > 0 ? `\n${issueText}` : ""}
-          </Text>
-        </View>
-      )}
-
-      {debug?.usedAveragePeriod === true &&
-        isFiniteNumber(debug.ballPeriod?.period) &&
-        debug.waterStrip &&
-        isFiniteNumber(debug.waterStrip.period) &&
+      {debug?.periodConsensus &&
+        debug.periodConsensus.rejected.length > 0 &&
         isFiniteNumber(debug.calculationPeriod) && (
           <View style={styles.periodAverageCard}>
             <Text style={styles.periodAverageTitle}>
-              {t("results.period_average_title")}
+              {t("results.period_consensus_title")}
             </Text>
             <Text style={styles.periodAverageText}>
-              {t("results.period_average_body", {
-                ball: fmtNum(debug.ballPeriod.period, 2),
-                water: fmtNum(debug.waterStrip.period, 2),
-                difference: isFiniteNumber(debug.periodDifferenceRatio)
-                  ? fmtNum(debug.periodDifferenceRatio * 100, 1)
-                  : "",
-                average: fmtNum(debug.calculationPeriod, 2),
+              {t("results.period_consensus_body", {
+                accepted: debug.periodConsensus.accepted.length,
+                total:
+                  debug.periodConsensus.accepted.length +
+                  debug.periodConsensus.rejected.length,
+                period: fmtNum(debug.calculationPeriod, 2),
+                dropped: debug.periodConsensus.rejected
+                  .map(
+                    (estimate) =>
+                      `${estimate.source} ${fmtNum(estimate.period, 2)} s (${t(
+                        `results.diag_consensus_reason_${estimate.reason}`
+                      )})`
+                  )
+                  .join(", "),
               })}
             </Text>
           </View>
         )}
 
-      {debug?.usedAveragePeriod !== true &&
-        debug?.periodSelectionMethod &&
-        isFiniteNumber(debug.ballPeriod?.period) &&
-        debug.waterStrip &&
-        isFiniteNumber(debug.waterStrip.period) &&
-        isFiniteNumber(debug.calculationPeriod) &&
-        isFiniteNumber(debug.periodDifferenceRatio) &&
-        isFiniteNumber(debug.periodAgreementLimit) &&
-        debug.periodDifferenceRatio > debug.periodAgreementLimit && (
-          <View style={styles.periodAverageCard}>
-            <Text style={styles.periodAverageTitle}>
-              {t("results.period_joint_title")}
+      {/* Depth per section: every value the run collected, section by section. */}
+      {sectionRows.map((row) => (
+        <View key={row.section} style={styles.sectionCard}>
+          <View style={styles.sectionHeader}>
+            <Text style={styles.sectionTitle}>
+              {t("results.section_title", { number: row.section })}
             </Text>
-            <Text style={styles.periodAverageText}>
-              {t("results.period_joint_body", {
-                ball: fmtNum(debug.ballPeriod.period, 2),
-                water: fmtNum(debug.waterStrip.period, 2),
-                difference: fmtNum(debug.periodDifferenceRatio * 100, 1),
-                selected: fmtNum(debug.calculationPeriod, 2),
-                method: t(
-                  `results.period_method_${debug.periodSelectionMethod}`
-                ),
-              })}
+            {isFiniteNumber(row.anchorSec) && (
+              <Text style={styles.sectionAnchor}>
+                {t("results.section_anchor", {
+                  seconds: fmtNum(row.anchorSec, 0),
+                })}
+              </Text>
+            )}
+            {row.section === referenceSection && (
+              <View style={styles.referenceTag}>
+                <Text style={styles.referenceTagTxt}>
+                  {t("results.section_reference")}
+                </Text>
+              </View>
+            )}
+          </View>
+
+          <View style={styles.depthBlock}>
+            <Text style={styles.depthLabelBig}>{t("results.col_depth")}</Text>
+            <Text style={styles.depthValue}>
+              {isNaN(row.depth)
+                ? t("results.value_unavailable")
+                : t("results.summary_value_unit", {
+                    value: fmtNum(row.depth, 2),
+                  })}
             </Text>
           </View>
-        )}
 
-      {debug && (
-        <MeasurementDiagnostics
-          debug={debug}
-          fallbackPeriod={T ?? NaN}
-          fallbackConfidence={Tconf}
-        />
-      )}
-
-      {mixedCount > 0 && (
-        <View style={styles.warningCard}>
-          <Text style={styles.warningTitle}>{t("results.mixed_title")}</Text>
-          <Text style={styles.warningText}>
-            {mixedCount === 1
-              ? t("results.mixed_body_one", { count: mixedCount })
-              : t("results.mixed_body_other", { count: mixedCount })}
-          </Text>
+          <SectionRow
+            label={t("results.section_range")}
+            value={
+              isFiniteNumber(row.rangeM)
+                ? `${fmtNum(row.rangeM, 1)} m`
+                : undefined
+            }
+          />
+          <SectionRow
+            label={t("results.section_range_shift")}
+            value={`${fmtNum(row.distance, 1)} m`}
+          />
+          <SectionRow
+            label={t("results.section_amplitude")}
+            value={
+              row.amplitudeRatio !== undefined
+                ? t("results.section_amplitude_value", {
+                    metres: fmtNum(row.amplitude, 3),
+                    ratio: fmtNum(row.amplitudeRatio, 2),
+                  })
+                : `${fmtNum(row.amplitude, 3)} m`
+            }
+          />
+          <SectionRow
+            label={t("results.section_pixel_swing")}
+            value={
+              isFiniteNumber(row.scale?.amplitudePx)
+                ? `${fmtNum(row.scale.amplitudePx, 1)} px`
+                : undefined
+            }
+          />
+          <SectionRow
+            label={t("results.section_period")}
+            value={
+              isFiniteNumber(row.period) ? `${fmtNum(row.period, 2)} s` : undefined
+            }
+          />
+          <SectionRow
+            label={t("results.section_ball_pixels")}
+            value={
+              isFiniteNumber(row.scale?.anchorDiameterPx)
+                ? `${fmtNum(row.scale.anchorDiameterPx, 1)} px`
+                : undefined
+            }
+          />
+          <SectionRow
+            label={t("results.section_scale")}
+            value={
+              isFiniteNumber(row.scale?.metresPerPixel)
+                ? t("results.section_scale_value", {
+                    value: fmtNum(row.scale.metresPerPixel * 1000, 2),
+                  })
+                : undefined
+            }
+          />
+          <SectionRow
+            label={t("results.section_tilt")}
+            value={
+              isFiniteNumber(row.scale?.rollDeg) &&
+              isFiniteNumber(row.scale?.pitchDeg)
+                ? t("results.section_tilt_value", {
+                    roll: fmtNum(row.scale.rollDeg, 0),
+                    pitch: fmtNum(row.scale.pitchDeg, 0),
+                  })
+                : undefined
+            }
+          />
+          <SectionRow
+            label={t("results.section_water_periods")}
+            value={
+              row.waterPeriods.length > 0
+                ? row.waterPeriods
+                    .map((period) => `${fmtNum(period, 2)} s`)
+                    .join(", ")
+                : undefined
+            }
+          />
         </View>
-      )}
-
-      {/* Data Table */}
-      {results.length > 0 && (
-        <View style={styles.table}>
-          <View style={styles.headerRow}>
-            <Text style={[styles.headerCell, { flex: 1 }]}>
-              {t("results.col_dist")}
-            </Text>
-            <Text style={[styles.headerCell, { flex: 0.9 }]}>
-              {t("results.col_period")}
-            </Text>
-            <Text style={[styles.headerCell, { flex: 1 }]}>
-              {t("results.col_amp")}
-            </Text>
-            <Text style={[styles.headerCell, { flex: 1 }]}>
-              {t("results.col_amp_ratio")}
-            </Text>
-            <Text style={[styles.headerCell, { flex: 1.2 }]}>
-              {t("results.col_depth")}
-            </Text>
-          </View>
-          {results.map((r, i) => (
-            <View
-              key={i}
-              style={[
-                styles.dataRow,
-                i % 2 === 0 ? styles.evenRow : styles.oddRow,
-              ]}
-            >
-              <Text style={[styles.dataCell, { flex: 1 }]}>
-                {fmtNum(r.distance, 1)}
-              </Text>
-              <Text style={[styles.dataCell, { flex: 0.9 }]}>
-                {isFiniteNumber(r.period)
-                  ? fmtNum(r.period, 2)
-                  : t("results.value_unavailable")}
-                {r.mixed ? t("results.row_mixed_suffix") : ""}
-              </Text>
-              <Text style={[styles.dataCell, { flex: 1 }]}>
-                {fmtNum(r.amplitude, 2)}
-              </Text>
-              <Text style={[styles.dataCell, { flex: 1 }]}>
-                {As !== undefined
-                  ? fmtNum(r.amplitude / As, 3)
-                  : t("results.value_unavailable")}
-              </Text>
-              <Text
-                style={[
-                  styles.dataCell,
-                  { flex: 1.2, fontWeight: "600" },
-                  isNaN(r.depth) && { color: "#e24b4a" },
-                ]}
-              >
-                {isNaN(r.depth)
-                  ? t("results.row_error")
-                  : fmtNum(r.depth, 2)}
-              </Text>
-            </View>
-          ))}
-        </View>
-      )}
+      ))}
 
       {/* Simple Bar Chart */}
       {validResults.length > 0 && (
         <>
           <Text style={styles.chartTitle}>{t("results.chart_title")}</Text>
-          <Text style={styles.hint}>{t("results.chart_hint")}</Text>
           <View style={styles.chart}>
-            {validResults.map((r, i) => {
-              const barHeight = (r.depth / maxDepth) * 160;
-              return (
-                <View key={i} style={styles.barColumn}>
+            {sectionRows
+              .filter((r) => !isNaN(r.depth))
+              .map((r) => {
+                const barHeight = (r.depth / maxDepth) * 160;
+                return (
+                  <View key={r.section} style={styles.barColumn}>
                   <Text style={styles.depthLabel}>{fmtNum(r.depth, 1)}m</Text>
                   <View
                     style={[
@@ -1319,7 +1317,7 @@ export default function ResultsScreen() {
                     ]}
                   />
                   <Text style={styles.distLabel}>
-                    {fmtNum(r.distance, 1)}m
+                    {t("results.section_short", { number: r.section })}
                   </Text>
                 </View>
               );
@@ -1349,6 +1347,14 @@ export default function ResultsScreen() {
           </Text>
         </View>
       </View>
+
+      {debug && (
+        <MeasurementDiagnostics
+          debug={debug}
+          fallbackPeriod={T ?? NaN}
+          fallbackConfidence={Tconf}
+        />
+      )}
 
       <Pressable onPress={() => router.back()} style={styles.newBtn}>
         <Text style={styles.newTxt}>{t("results.new_measurement")}</Text>
@@ -1441,25 +1447,6 @@ const styles = StyleSheet.create({
     fontSize: 13,
     lineHeight: 18,
   },
-  warningCard: {
-    backgroundColor: "rgba(239,159,39,0.12)",
-    borderColor: "rgba(239,159,39,0.5)",
-    borderWidth: 1,
-    borderRadius: 12,
-    padding: 12,
-    marginBottom: 18,
-  },
-  warningTitle: {
-    color: "#f3b75f",
-    fontSize: 14,
-    fontWeight: "700",
-    marginBottom: 4,
-  },
-  warningText: {
-    color: "#d8c5a3",
-    fontSize: 13,
-    lineHeight: 18,
-  },
   debugCard: {
     backgroundColor: "#0e1825",
     borderColor: "#1e2d42",
@@ -1521,38 +1508,81 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     marginBottom: 5,
   },
-  table: {
-    borderRadius: 10,
-    overflow: "hidden",
+  sectionCard: {
+    marginHorizontal: 16,
+    marginBottom: 12,
+    backgroundColor: "#0e1825",
     borderWidth: 1,
     borderColor: "#1e2d42",
-    marginBottom: 28,
+    borderRadius: 12,
+    padding: 14,
   },
-  headerRow: {
+  sectionHeader: {
     flexDirection: "row",
-    backgroundColor: "#132e4d",
-    paddingVertical: 10,
-    paddingHorizontal: 12,
+    alignItems: "center",
+    gap: 8,
+    marginBottom: 10,
   },
-  headerCell: {
+  sectionTitle: {
+    color: "#e8f0fe",
+    fontSize: 16,
+    fontWeight: "700",
+  },
+  sectionAnchor: {
+    color: "#5a7a9a",
+    fontSize: 12,
+    flex: 1,
+    fontVariant: ["tabular-nums"],
+  },
+  referenceTag: {
+    backgroundColor: "#14324a",
+    borderRadius: 10,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  referenceTagTxt: {
+    color: "#8ed8ff",
+    fontSize: 10,
+    fontWeight: "700",
+  },
+  depthBlock: {
+    flexDirection: "row",
+    alignItems: "flex-end",
+    justifyContent: "space-between",
+    paddingBottom: 12,
+    marginBottom: 8,
+    borderBottomWidth: 1,
+    borderBottomColor: "#1e2d42",
+  },
+  depthLabelBig: {
+    color: "#8ca0bd",
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  depthValue: {
+    color: "#4fc3f7",
+    fontSize: 30,
+    fontWeight: "800",
+    fontVariant: ["tabular-nums"],
+  },
+  sectionRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "flex-start",
+    gap: 12,
+    paddingVertical: 3,
+  },
+  sectionRowLabel: {
+    color: "#7a8ba3",
+    fontSize: 12,
+  },
+  sectionRowValue: {
+    color: "#c8d6e5",
     fontSize: 12,
     fontWeight: "600",
-    color: "#4fc3f7",
-  },
-  dataRow: {
-    flexDirection: "row",
-    paddingVertical: 10,
-    paddingHorizontal: 12,
-  },
-  evenRow: {
-    backgroundColor: "#0e1825",
-  },
-  oddRow: {
-    backgroundColor: "#111e2e",
-  },
-  dataCell: {
-    fontSize: 14,
-    color: "#c8d6e5",
+    flexShrink: 1,
+    textAlign: "right",
+    fontVariant: ["tabular-nums"],
   },
   chartTitle: {
     fontSize: 16,

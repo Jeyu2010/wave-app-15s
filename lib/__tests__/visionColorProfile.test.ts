@@ -20,6 +20,23 @@ type VisionColorApi = {
     huePeak: number;
     averageHue: number;
     foregroundChromaticMean: number[];
+    satRange: [number, number];
+    valRange: [number, number];
+    measuredSatRange: [number, number];
+    measuredValRange: [number, number];
+    foregroundColorMean: number[];
+    foregroundLuminanceMean: number;
+    foregroundSaturationMean: number;
+    foregroundValueMean: number;
+    foregroundSampleCount: number;
+    backgroundColorMean: number[] | null;
+    backgroundLuminanceMean: number | null;
+    backgroundSatRange: [number, number] | null;
+    backgroundValRange: [number, number] | null;
+    backgroundSampleCount: number;
+    sampleRadiusPx: number;
+    foregroundRadiusFraction: number;
+    backgroundRingFraction: [number, number];
   } | null;
 };
 
@@ -125,5 +142,115 @@ describe("ball color profile", () => {
     // The peak remains the original tracking diagnostic; only the displayed
     // color now uses the full-circle average.
     expect(wholeBallAverage!.huePeak).toBe(insetAverage!.huePeak);
+  });
+});
+
+describe("Circling1 appearance profile", () => {
+  test("records the ball's average color and brightness", () => {
+    const profile = loadColorApi().buildProfile(
+      greenBallFrame(80, 80),
+      40,
+      40,
+      18,
+      "med",
+      true
+    );
+
+    expect(profile).not.toBeNull();
+    // The ball body is a flat rgb(30, 210, 60).
+    expect(profile!.foregroundColorMean[0]).toBeCloseTo(30, 0);
+    expect(profile!.foregroundColorMean[1]).toBeCloseTo(210, 0);
+    expect(profile!.foregroundColorMean[2]).toBeCloseTo(60, 0);
+    expect(profile!.foregroundLuminanceMean).toBeCloseTo(
+      0.2126 * 30 + 0.7152 * 210 + 0.0722 * 60,
+      1
+    );
+    expect(profile!.foregroundSampleCount).toBeGreaterThan(0);
+  });
+
+  test("records the surrounding-background ring separately from the ball", () => {
+    const profile = loadColorApi().buildProfile(
+      greenBallFrame(80, 80),
+      40,
+      40,
+      18,
+      "med",
+      true
+    );
+
+    expect(profile).not.toBeNull();
+    // The water around the ball is a flat rgb(90, 55, 45).
+    expect(profile!.backgroundColorMean![0]).toBeCloseTo(90, 0);
+    expect(profile!.backgroundColorMean![1]).toBeCloseTo(55, 0);
+    expect(profile!.backgroundColorMean![2]).toBeCloseTo(45, 0);
+    expect(profile!.backgroundLuminanceMean).toBeCloseTo(
+      0.2126 * 90 + 0.7152 * 55 + 0.0722 * 45,
+      1
+    );
+    expect(profile!.backgroundSampleCount).toBeGreaterThan(0);
+    expect(profile!.backgroundSatRange).not.toBeNull();
+    expect(profile!.backgroundValRange).not.toBeNull();
+    // Ball and background must not collapse into one another.
+    expect(profile!.foregroundLuminanceMean).toBeGreaterThan(
+      profile!.backgroundLuminanceMean! + 50
+    );
+  });
+
+  test("keeps measured ranges unexpanded while matching ranges widen", () => {
+    const api = loadColorApi();
+    const image = greenBallFrame(80, 80);
+    const low = api.buildProfile(image, 40, 40, 18, "low", true);
+    const high = api.buildProfile(image, 40, 40, 18, "high", true);
+
+    expect(low).not.toBeNull();
+    expect(high).not.toBeNull();
+    // Sensitivity must not rewrite what was actually observed.
+    expect(high!.measuredSatRange).toEqual(low!.measuredSatRange);
+    expect(high!.measuredValRange).toEqual(low!.measuredValRange);
+    // The matching window still widens with sensitivity.
+    expect(high!.satRange[0]).toBeLessThan(low!.satRange[0]);
+    expect(high!.valRange[0]).toBeLessThan(low!.valRange[0]);
+    // A flat ball has a single observed value, inside the matching window.
+    expect(low!.measuredSatRange[0]).toBe(low!.measuredSatRange[1]);
+    expect(low!.measuredSatRange[0]).toBeGreaterThanOrEqual(low!.satRange[0]);
+    expect(low!.measuredSatRange[1]).toBeLessThanOrEqual(low!.satRange[1]);
+    expect(low!.foregroundSaturationMean).toBeCloseTo(
+      low!.measuredSatRange[0],
+      5
+    );
+    expect(low!.foregroundValueMean).toBeCloseTo(low!.measuredValRange[0], 5);
+  });
+
+  test("keeps the rim outside the inner 92% out of the ball color", () => {
+    const profile = loadColorApi().buildProfile(
+      blueRimmedGreenBallFrame(80, 80),
+      40,
+      40,
+      18,
+      "med",
+      true
+    );
+
+    expect(profile).not.toBeNull();
+    // The blue rim sits between 16.6 and 18 px, so a full-radius sample would
+    // drag the blue channel up toward 220.
+    expect(profile!.foregroundColorMean[2]).toBeLessThan(90);
+    expect(profile!.foregroundColorMean[1]).toBeGreaterThan(180);
+  });
+
+  test("records the sampling geometry it used", () => {
+    const profile = loadColorApi().buildProfile(
+      greenBallFrame(80, 80),
+      40,
+      40,
+      18,
+      "med",
+      true
+    );
+
+    expect(profile).not.toBeNull();
+    expect(profile!.sampleRadiusPx).toBeCloseTo(18, 5);
+    expect(profile!.foregroundRadiusFraction).toBeCloseTo(0.92, 5);
+    expect(profile!.backgroundRingFraction).toEqual([1.18, 1.75]);
   });
 });

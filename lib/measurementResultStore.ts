@@ -1,67 +1,30 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { withTimeout } from "./asyncTimeout";
 
-export type MeasurementComponentPayload = {
-  period: number;
-  amplitude: number;
-  refAmplitude?: number;
-  weight?: number;
-  confidence?: number;
-};
-
 export type MeasurementPointPayload = {
+  /** 1-based analysis section this point came from. */
+  section?: number;
+  /** Range change from the reference section, metres. */
   distance: number;
   amplitude: number;
+  /** Absolute camera-to-ball range for this section, metres. */
+  rangeM?: number;
   period?: number;
   periodConf?: number;
-  components?: MeasurementComponentPayload[];
 };
 
-export type MeasurementAnalysisStatus =
-  | "complete"
-  | "low-quality"
-  | "diagnostic-only";
-
-export const MEASUREMENT_QUALITY_ISSUES = [
-  "too-few-frames",
-  "frame-extraction-interrupted",
-  "frame-analysis-interrupted",
-  "vision-engine-recovered",
-  "ball-not-found",
-  "ball-track-static",
-  "relaxed-tracking-confidence",
-  "low-tracking-confidence",
-  "relaxed-ball-size",
-  "invalid-ball-size",
-  "geometry-frame-rejections",
-  "relaxed-stationary-filter",
-  "weak-reference-coverage",
-  "reference-track-unavailable",
-  "relaxed-ball-period",
-  "relaxed-water-period",
-  "water-supported-ball-period",
-  "period-unavailable",
-  "water-period-unavailable",
-  "period-disagreement",
-  "relaxed-segment-coverage",
-  "relaxed-diameter-filter",
-  "partial-segments",
-  "reference-amplitude-unavailable",
-] as const;
-
-export type MeasurementQualityIssue =
-  (typeof MEASUREMENT_QUALITY_ISSUES)[number];
-
+/**
+ * Whatever the run managed to measure. Every field beyond `points` is optional
+ * because a partial measurement is still shown: the app reports the numbers it
+ * has rather than withholding them behind a status.
+ */
 export type StoredMeasurementResult = {
-  /** Missing only when a diagnostic-only run could not measure a period. */
+  /** Wave period, when one could be measured. */
   T?: number;
-  /** Missing only when a diagnostic-only run could not measure a reference amplitude. */
+  /** Reference-section amplitude, when one could be measured. */
   As?: number;
   Tconf?: number;
   points: MeasurementPointPayload[];
-  analysisStatus?: MeasurementAnalysisStatus;
-  /** Stable reason codes translated by the Results screen. */
-  qualityIssues?: MeasurementQualityIssue[];
   debug?: Record<string, unknown> | null;
 };
 
@@ -70,7 +33,6 @@ export const MEASUREMENT_RESULT_STORAGE_TIMEOUT_MS = 3000;
 const STORAGE_INDEX_KEY = "@wave-depth/measurement-results/index-v1";
 const STORAGE_RESULT_PREFIX = "@wave-depth/measurement-results/result-v1/";
 const results = new Map<string, StoredMeasurementResult>();
-const qualityIssueSet = new Set<string>(MEASUREMENT_QUALITY_ISSUES);
 let resultCounter = 0;
 let persistenceQueue: Promise<void> = Promise.resolve();
 
@@ -127,24 +89,6 @@ function finiteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
-export function attachReferenceComponentAmplitudes(
-  components: readonly MeasurementComponentPayload[],
-  referenceComponents: readonly MeasurementComponentPayload[],
-  periodTolerance: number = 0.001
-): MeasurementComponentPayload[] {
-  return components.flatMap((component) => {
-    const reference = referenceComponents.find(
-      (candidate) =>
-        Math.abs(candidate.period - component.period) < periodTolerance &&
-        finiteNumber(candidate.amplitude) &&
-        candidate.amplitude > 0
-    );
-    return reference
-      ? [{ ...component, refAmplitude: reference.amplitude }]
-      : [];
-  });
-}
-
 function optionalFiniteNumber(value: unknown): value is number | undefined {
   return value === undefined || finiteNumber(value);
 }
@@ -153,31 +97,17 @@ function optionalPositiveNumber(value: unknown): value is number | undefined {
   return value === undefined || (finiteNumber(value) && value > 0);
 }
 
-function validComponent(value: unknown): value is MeasurementComponentPayload {
-  if (!value || typeof value !== "object") return false;
-  const component = value as Partial<MeasurementComponentPayload>;
-  return (
-    finiteNumber(component.period) &&
-    component.period > 0 &&
-    finiteNumber(component.amplitude) &&
-    component.amplitude > 0 &&
-    optionalFiniteNumber(component.refAmplitude) &&
-    optionalFiniteNumber(component.weight) &&
-    optionalFiniteNumber(component.confidence)
-  );
-}
-
 function validPoint(value: unknown): value is MeasurementPointPayload {
   if (!value || typeof value !== "object") return false;
   const point = value as Partial<MeasurementPointPayload>;
   return (
+    optionalPositiveNumber(point.section) &&
     finiteNumber(point.distance) &&
     finiteNumber(point.amplitude) &&
     point.amplitude > 0 &&
+    optionalPositiveNumber(point.rangeM) &&
     optionalFiniteNumber(point.period) &&
-    optionalFiniteNumber(point.periodConf) &&
-    (point.components === undefined ||
-      (Array.isArray(point.components) && point.components.every(validComponent)))
+    optionalFiniteNumber(point.periodConf)
   );
 }
 
@@ -186,51 +116,22 @@ export function validateMeasurementResult(
 ): StoredMeasurementResult | null {
   if (!value || typeof value !== "object") return null;
   const result = value as Partial<StoredMeasurementResult>;
-  const analysisStatus = result.analysisStatus ?? "complete";
-  const validStatus =
-    analysisStatus === "complete" ||
-    analysisStatus === "low-quality" ||
-    analysisStatus === "diagnostic-only";
-  const validIssues =
-    result.qualityIssues === undefined ||
-    (Array.isArray(result.qualityIssues) &&
-      result.qualityIssues.every(
-        (issue) => typeof issue === "string" && qualityIssueSet.has(issue)
-      ));
   const points = Array.isArray(result.points) ? result.points : null;
-  const validSharedFields =
-    validStatus &&
-    optionalFiniteNumber(result.Tconf) &&
-    points !== null &&
-    points.every(validPoint) &&
-    validIssues &&
-    (result.debug === undefined ||
-      result.debug === null ||
-      (typeof result.debug === "object" && !Array.isArray(result.debug)));
-
-  if (!validSharedFields) return null;
-
-  if (analysisStatus === "diagnostic-only") {
-    if (
-      !optionalPositiveNumber(result.T) ||
-      !optionalPositiveNumber(result.As)
-    ) {
-      return null;
-    }
-    return result as StoredMeasurementResult;
-  }
-
+  if (points === null || !points.every(validPoint)) return null;
   if (
-    !finiteNumber(result.T) ||
-    result.T <= 0 ||
-    !finiteNumber(result.As) ||
-    result.As <= 0 ||
-    points === null ||
-    points.length === 0
+    !optionalPositiveNumber(result.T) ||
+    !optionalPositiveNumber(result.As) ||
+    !optionalFiniteNumber(result.Tconf)
   ) {
     return null;
   }
-
+  if (
+    result.debug !== undefined &&
+    result.debug !== null &&
+    (typeof result.debug !== "object" || Array.isArray(result.debug))
+  ) {
+    return null;
+  }
   return result as StoredMeasurementResult;
 }
 

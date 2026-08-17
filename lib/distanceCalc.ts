@@ -21,20 +21,6 @@ function getDeviceModelId(): string | null {
 }
 
 /**
- * Calculate distance from camera to an object of known size
- *
- * distance = (focalLengthPx * realDiameter) / pixelDiameter
- */
-export function computeDistance(
-  focalLengthPx: number,
-  realDiameter: number,
-  pixelDiameter: number
-): number {
-  if (pixelDiameter <= 0) return Infinity;
-  return (focalLengthPx * realDiameter) / pixelDiameter;
-}
-
-/**
  * Last-resort fallback focal length. Kept exported for backwards
  * compatibility with callers that haven't migrated to getFocalLengthPx.
  * Assumes iPhone main 1x and that f_px ≈ imageWidth (true only when the

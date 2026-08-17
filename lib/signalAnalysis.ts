@@ -25,21 +25,6 @@ export type SpectralComponent = {
   temporalCoverage: number;
 };
 
-export type MultiSineComponentFit = {
-  period: number;      // seconds
-  frequency: number;   // Hz
-  amplitude: number;   // y units
-  phase: number;       // radians, atan2(b, a)
-};
-
-export type MultiSineFit = {
-  components: MultiSineComponentFit[];
-  offset: number;
-  drift: number;
-  fitError: number;
-  confidence: number;  // R² for the combined multi-sine fit
-};
-
 function clamp(value: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, value));
 }
@@ -828,90 +813,4 @@ export function estimateDiagnosticPeriodCandidates(
         Math.abs(component.period - selectedPeriod) > matchToleranceSec
     )
     .slice(0, candidateLimit);
-}
-
-export function fitMultiSineAtFrequencies(
-  samples: Sample[],
-  fps: number,
-  frequencies: number[]
-): MultiSineFit {
-  if (frequencies.length === 0) {
-    throw new Error("Multi-sine fit needs at least one frequency");
-  }
-  for (const frequency of frequencies) {
-    if (!(frequency > 0) || !isFinite(frequency)) {
-      throw new Error("Frequencies must be positive");
-    }
-  }
-
-  const paramCount = 2 + 2 * frequencies.length;
-  if (samples.length < paramCount + 1) {
-    throw new Error("Multi-sine fit needs more data points");
-  }
-
-  const ts = sampleTimes(samples, fps);
-  const ys = samples.map((s) => s.y);
-  const design = ts.map((t) => {
-    const row = [1, t];
-    for (const frequency of frequencies) {
-      const omega = 2 * Math.PI * frequency;
-      row.push(Math.sin(omega * t), Math.cos(omega * t));
-    }
-    return row;
-  });
-
-  const beta = solveLeastSquaresQR(design, ys);
-  const [trendC, trendD] = solveLeastSquaresQR(
-    ts.map((t) => [1, t]),
-    ys
-  );
-  let sse = 0;
-  let trendSse = 0;
-
-  for (let i = 0; i < ts.length; i++) {
-    const t = ts[i];
-    let yhat = beta[0] + beta[1] * t;
-    for (let j = 0; j < frequencies.length; j++) {
-      const omega = 2 * Math.PI * frequencies[j];
-      yhat +=
-        beta[2 + 2 * j] * Math.sin(omega * t) +
-        beta[3 + 2 * j] * Math.cos(omega * t);
-    }
-    const residual = ys[i] - yhat;
-    sse += residual * residual;
-    const trendResidual = ys[i] - (trendC + trendD * t);
-    trendSse += trendResidual * trendResidual;
-  }
-
-  const components = frequencies.map((frequency, idx) => {
-    const a = beta[2 + 2 * idx];
-    const b = beta[3 + 2 * idx];
-    return {
-      period: 1 / frequency,
-      frequency,
-      amplitude: Math.sqrt(a * a + b * b),
-      phase: Math.atan2(b, a),
-    };
-  });
-
-  const r2 = trendSse > 0 ? 1 - sse / trendSse : 0;
-  return {
-    components,
-    offset: beta[0],
-    drift: beta[1],
-    fitError: sse / Math.max(ys.length, 1),
-    confidence: Math.max(0, Math.min(1, r2)),
-  };
-}
-
-/**
- * Convert pixel amplitude to real amplitude using ball calibration.
- */
-export function pixelToReal(
-  pixelAmplitude: number,
-  ballPixelDiameter: number,
-  ballRealDiameter: number
-): number {
-  const scale = ballRealDiameter / ballPixelDiameter;
-  return pixelAmplitude * scale;
 }

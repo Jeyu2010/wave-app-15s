@@ -88,19 +88,3 @@ export function computeDepth(
   const depth = (zt * G * Math.tanh(zt)) / (omega * omega);
   return depth;
 }
-
-/**
- * Compute depth profile from multiple amplitude measurements.
- * Reference z_s sits on the shallow/increasing branch (kh < 1.2), so every
- * measured point is solved on the shallow branch as well.
- */
-export function computeProfile(
-  T: number,
-  As: number,
-  points: { distance: number; amplitude: number }[]
-): { distance: number; depth: number }[] {
-  return points.map((pt) => ({
-    distance: pt.distance,
-    depth: computeDepth(T, As, pt.amplitude),
-  }));
-}

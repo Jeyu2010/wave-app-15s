@@ -4,11 +4,9 @@ import {
   estimateDiagnosticPeriodCandidates,
   estimateDominantPeriods,
   fitSine,
-  fitMultiSineAtFrequencies,
   fitSineAtFrequency,
   lowPassSamples,
   medianSmoothSamplesByTime,
-  pixelToReal,
 } from "../signalAnalysis";
 
 // Deterministic pseudo-random for noise (seeded LCG so tests don't flake).
@@ -144,17 +142,6 @@ describe("multi-period wave analysis", () => {
     });
     expect(components.some((c) => Math.abs(c.period - 8) < 0.25)).toBe(true);
     expect(components.some((c) => Math.abs(c.period - 4.5) < 0.25)).toBe(true);
-  });
-
-  test("recovers amplitudes for locked mixed-wave periods", () => {
-    const samples = makeSamples(300, 5, (t) =>
-      30 * Math.sin((2 * Math.PI * t) / 8 + 0.2) +
-      12 * Math.sin((2 * Math.PI * t) / 4.5 - 0.6)
-    );
-    const fit = fitMultiSineAtFrequencies(samples, 5, [1 / 8, 1 / 4.5]);
-    expect(Math.abs(fit.components[0].amplitude - 30)).toBeLessThan(0.5);
-    expect(Math.abs(fit.components[1].amplitude - 12)).toBeLessThan(0.5);
-    expect(fit.confidence).toBeGreaterThan(0.99);
   });
 
   test("renormalizes power shares after dropping weak peaks", () => {
@@ -389,11 +376,6 @@ describe("filtered main-wave detection", () => {
   });
 });
 
-describe("pixelToReal", () => {
-  test("scales by ball-diameter ratio", () => {
-    expect(pixelToReal(50, 100, 0.22)).toBeCloseTo(0.11, 5);
-  });
-});
 
 // Inline copies of the correction math from processing.tsx, kept here
 // to lock the formulas. If someone changes the math in processing.tsx

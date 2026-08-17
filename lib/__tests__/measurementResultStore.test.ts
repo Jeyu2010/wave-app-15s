@@ -18,7 +18,6 @@ jest.mock("@react-native-async-storage/async-storage", () => ({
 
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import {
-  attachReferenceComponentAmplitudes,
   clearMeasurementResultsForTests,
   getMeasurementResult,
   loadMeasurementResult,
@@ -73,16 +72,38 @@ describe("measurement result store", () => {
     expect(getMeasurementResult(id)).toBe(result);
   });
 
-  test("omits components without a measured reference amplitude", () => {
+  test("accepts a section number on a point", () => {
     expect(
-      attachReferenceComponentAmplitudes(
-        [
-          { period: 4, amplitude: 0.2 },
-          { period: 6, amplitude: 0.1 },
-        ],
-        [{ period: 4, amplitude: 0.25 }]
-      )
-    ).toEqual([{ period: 4, amplitude: 0.2, refAmplitude: 0.25 }]);
+      validateMeasurementResult({
+        T: 5,
+        As: 0.2,
+        points: [{ section: 3, distance: 0, amplitude: 0.2 }],
+      })
+    ).not.toBeNull();
+    expect(
+      validateMeasurementResult({
+        T: 5,
+        As: 0.2,
+        points: [{ section: 0, distance: 0, amplitude: 0.2 }],
+      })
+    ).toBeNull();
+  });
+
+  test("accepts an optional absolute range on a point", () => {
+    expect(
+      validateMeasurementResult({
+        T: 5,
+        As: 0.2,
+        points: [{ distance: 0, amplitude: 0.2, rangeM: 14.5 }],
+      })
+    ).not.toBeNull();
+    expect(
+      validateMeasurementResult({
+        T: 5,
+        As: 0.2,
+        points: [{ distance: 0, amplitude: 0.2, rangeM: -1 }],
+      })
+    ).toBeNull();
   });
 
   test("rejects malformed route payloads instead of letting results crash", () => {
@@ -98,8 +119,6 @@ describe("measurement result store", () => {
 
   test("stores diagnostic-only results without inventing physics inputs", async () => {
     const result: StoredMeasurementResult = {
-      analysisStatus: "diagnostic-only",
-      qualityIssues: ["period-unavailable"],
       points: [],
       debug: {
         extractedFrames: 600,
@@ -126,46 +145,31 @@ describe("measurement result store", () => {
     expect(validateMeasurementResult(result)).toBe(result);
   });
 
-  test("keeps low-quality depth results subject to complete-result validation", () => {
+  test("keeps a partial measurement instead of discarding it", () => {
+    // Analysis that stopped early still has diagnostics worth showing.
     expect(
       validateMeasurementResult({
-        analysisStatus: "low-quality",
-        qualityIssues: ["water-period-unavailable"],
-        T: 5,
-        As: 0.2,
+        points: [],
+        debug: { stoppedAt: "period-unavailable" },
+      })
+    ).not.toBeNull();
+    // A period without an amplitude is still worth keeping.
+    expect(validateMeasurementResult({ T: 5, points: [] })).not.toBeNull();
+    // As are the points themselves when the period could not be measured.
+    expect(
+      validateMeasurementResult({
         points: [{ distance: 0, amplitude: 0.2 }],
       })
     ).not.toBeNull();
-    expect(
-      validateMeasurementResult({
-        analysisStatus: "low-quality",
-        qualityIssues: ["water-period-unavailable"],
-        points: [],
-      })
-    ).toBeNull();
   });
 
-  test("rejects malformed diagnostic status and issue payloads", () => {
-    expect(
-      validateMeasurementResult({
-        analysisStatus: "diagnostic-only",
-        T: 0,
-        points: [],
-      })
-    ).toBeNull();
-    expect(
-      validateMeasurementResult({
-        analysisStatus: "unknown",
-        points: [],
-      })
-    ).toBeNull();
-    expect(
-      validateMeasurementResult({
-        analysisStatus: "diagnostic-only",
-        qualityIssues: ["not-a-real-quality-issue"],
-        points: [],
-      })
-    ).toBeNull();
+  test("still rejects values that would corrupt the physics", () => {
+    expect(validateMeasurementResult({ T: 0, points: [] })).toBeNull();
+    expect(validateMeasurementResult({ As: -1, points: [] })).toBeNull();
+    expect(validateMeasurementResult({ Tconf: NaN, points: [] })).toBeNull();
+    expect(validateMeasurementResult({ points: "nope" })).toBeNull();
+    expect(validateMeasurementResult({ points: [], debug: [] })).toBeNull();
+    expect(validateMeasurementResult(null)).toBeNull();
   });
 
   test("restores a result from durable storage", async () => {

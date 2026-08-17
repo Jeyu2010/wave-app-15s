@@ -35,7 +35,6 @@ import {
   estimateDiagnosticPeriodCandidates,
   estimateDominantPeriods,
   fitSineAtFrequency,
-  fitMultiSineAtFrequencies,
   medianSmoothSamplesByTime,
   assessTemporalCoverage,
 } from "../lib/signalAnalysis";
@@ -45,30 +44,32 @@ import {
 import { DEFAULT_FOCAL_LENGTH_PX, getFocalLengthPx } from "../lib/distanceCalc";
 import { reconstructBallWorldPosition } from "../lib/ballGeometry";
 import {
+  metresPerPixel,
+  opticalDepthM,
+  pixelAmplitudeToMetres,
+  verticalImageSignal,
+} from "../lib/verticalAmplitude";
+import {
   cameraIntrinsicsAt,
   parseCaptureSidecar,
   synchronizedOrientationAt,
 } from "../lib/captureCalibration";
 import { filterCleanStationaryFrames } from "../lib/trackingQuality";
 import {
-  ballSpectrumAndStripPeriodAgree,
-  BALL_STRIP_AGREEMENT_TOLERANCE,
-  combinePeriodConfidence,
+  combinePeriodEstimates,
   MIN_COMPLETE_WAVE_CYCLES,
-  periodDifferenceRatio,
-  selectJointCalculationPeriod,
-  selectBestWaterStripFit,
-  selectRelaxedWaterStripFit,
-  waterFitsSupportingSelection,
-  WaterStripPeriodFit,
-} from "../lib/waterStripAnalysis";
+  PERIOD_AGREEMENT_TOLERANCE,
+  type PeriodConsensus,
+  type PeriodEstimate,
+  type WaterCellPeriodFit,
+} from "../lib/periodConsensus";
 import { Z_S } from "../constants/physics";
 import {
   ANALYSIS_FRAME_INTERVAL_MS,
   ANALYSIS_FRAME_RATE,
+  ANALYSIS_SECTION_SEC,
   DIAMETER_MEDIAN_WINDOW_SEC,
   MAX_ANALYSIS_FRAMES,
-  MEASUREMENT_SEGMENT_SEC,
   MIN_SEGMENT_TRACKING_COVERAGE,
   POSITION_MEDIAN_WINDOW_SEC,
   WATER_STRIP_MIN_DURATION_SEC,
@@ -83,12 +84,14 @@ import {
   readTimestampedVideoFrameBatch,
   startTimestampedVideoReader,
 } from "../lib/videoFrameReader";
-import {
-  attachReferenceComponentAmplitudes,
-  saveMeasurementResult,
-  type MeasurementQualityIssue,
-} from "../lib/measurementResultStore";
+import { saveMeasurementResult } from "../lib/measurementResultStore";
 import { applyZoomToFocalLength } from "../lib/zoomCalibration";
+import {
+  parseCircling2Selections,
+  scaleSelectionToFrame,
+  selectionForSection,
+  type Circling2Selection,
+} from "../lib/circling2";
 import {
   deleteLocalFileQuietly,
   deleteLocalFilesQuietly,
@@ -110,7 +113,7 @@ const ZERO_ORIENTATION: Orientation = { roll: 0, pitchDown: 0 };
 const FRAME_INTERVAL_MS = ANALYSIS_FRAME_INTERVAL_MS;
 const MAX_FRAMES = MAX_ANALYSIS_FRAMES;
 const FPS = ANALYSIS_FRAME_RATE;
-const SEGMENT_SEC = MEASUREMENT_SEGMENT_SEC;
+const SEGMENT_SEC = ANALYSIS_SECTION_SEC;
 const WAVE_MIN_PERIOD_SEC = 3;
 const WAVE_MAX_PERIOD_SEC = 10;
 const RELAXED_WAVE_MIN_PERIOD_SEC = 1.5;
@@ -166,25 +169,12 @@ type WaterStripSample = {
   frameIndex: number;
   timeSec: number;
   regionId: string;
-  angleDeg: number;
   brightness: number;
   contrast: number;
   usableFraction: number;
-  registrationX?: number;
-  registrationY?: number;
-  registrationConfidence?: number;
-  staticMaskedFraction?: number;
-};
-
-type BallSeed = {
-  id: number;
-  x: number;
-  y: number;
-  frameWidth: number;
-  frameHeight: number;
-  timeMs?: number;
-  pixelDiameter?: number;
-  thumbnailUri?: string;
+  baselineLuminance?: number;
+  chromaDistance?: number;
+  chromaStable?: boolean;
 };
 
 type ProcessingActivityStage =
@@ -226,16 +216,20 @@ export default function ProcessingScreen() {
       return null;
     }
   })();
-  const ballSeed: BallSeed | null = (() => {
+  // One Circling2 selection per complete analysis section, already converted
+  // out of the editor's display zoom and into recorded-video pixels.
+  const sectionSeeds: Circling2Selection[] = (() => {
     try {
-      return typeof params.ballSeed === "string"
-        ? JSON.parse(params.ballSeed)
-        : null;
+      return typeof params.ballSeeds === "string"
+        ? parseCircling2Selections(JSON.parse(params.ballSeeds))
+        : [];
     } catch {
-      return null;
+      return [];
     }
   })();
-  const seedThumbnailUri = ballSeed?.thumbnailUri;
+  // Sections 2+ are stored for the per-section tracker; today only the first
+  // still seeds the single continuous track.
+  const ballSeed = sectionSeeds[0] ?? null;
 
   const [status, setStatus] = useState(t("processing.preparing"));
   const [progress, setProgress] = useState(0);
@@ -299,16 +293,11 @@ export default function ProcessingScreen() {
         clearTimeout(resultsTimerRef.current);
         resultsTimerRef.current = null;
       }
-      const uris = [
-        ...ownedTempUris,
-        videoUri,
-        motionUriParam,
-        seedThumbnailUri,
-      ];
+      const uris = [...ownedTempUris, videoUri, motionUriParam];
       ownedTempUris.clear();
       void deleteLocalFilesQuietly(uris);
     };
-  }, [motionUriParam, seedThumbnailUri, videoUri]);
+  }, [motionUriParam, videoUri]);
 
   function onWebViewMsg(event: any) {
     handleVisionMessage(event);
@@ -358,10 +347,6 @@ export default function ProcessingScreen() {
         setStatus(t("processing.no_registered_ball"));
         return;
       }
-      const qualityIssues: MeasurementQualityIssue[] = [];
-      const addQualityIssue = (issue: MeasurementQualityIssue) => {
-        if (!qualityIssues.includes(issue)) qualityIssues.push(issue);
-      };
       const processingStartedAtMs = Date.now();
       const ballColor = t("ballRegister.color_" + ball.colorName);
       // Native captures store per-frame intrinsics and Core Motion gravity on
@@ -660,7 +645,6 @@ export default function ProcessingScreen() {
                 extractionFailure =
                   error instanceof Error ? error.message : "Native frame read failed";
                 if (isOperationTimeoutError(error)) extractionTimeoutCount++;
-                addQualityIssue("frame-extraction-interrupted");
                 stopExtraction = true;
                 return;
               }
@@ -737,7 +721,6 @@ export default function ProcessingScreen() {
                 if (consecutiveFails >= 3) {
                   stop = true;
                   extractionFailure = "Three consecutive frame reads failed";
-                  addQualityIssue("frame-extraction-interrupted");
                 }
               }
             }
@@ -765,9 +748,10 @@ export default function ProcessingScreen() {
         | "default" = "default";
 
       const tracking: TrackingData = { frames: [] };
-      const ballProfiles = [{ id: ball.id, profile: ball.colorProfile }];
+      // The engine holds each section's appearance profile from its anchor,
+      // so frames only need to say which ball to look for.
+      const ballProfiles = [{ id: ball.id }];
       const waterStripSamples: WaterStripSample[] = [];
-      const seedTimeSec = Math.max(0, (ballSeed?.timeMs ?? 0) / 1000);
       const pendingFrameDeletions = new Set<Promise<void>>();
       let frameCleanupCount = 0;
       let frameCleanupTotalMs = 0;
@@ -814,65 +798,89 @@ export default function ProcessingScreen() {
         trackingStartedAtMs = Date.now();
         let seedApplied = false;
         let hasPostSeedDetection = false;
+        let activeSectionIndex: number | undefined;
         let f = 0;
         let consecutiveFrameErrors = 0;
 
-        const seedUserSelection = async (
+        /** The Circling2 section a frame belongs to, or undefined in a gap. */
+        const sectionAtTime = (
+          timeSec: number
+        ): Circling2Selection | undefined =>
+          sectionSeeds.find((selection) => {
+            const bounds = measurementTimeBounds(selection.sectionIndex);
+            return timeSec >= bounds.startSec && timeSec < bounds.endSec;
+          });
+
+        /**
+         * Installs one section's Circling2 anchor. PXD2, P2 and the appearance
+         * profile all switch together, and the previous section's track state
+         * is cleared so nothing carries across the gap.
+         */
+        const beginSection = async (
+          selection: Circling2Selection,
           actualFrameIndex: number,
           timeSec: number
         ) => {
-          if (
-            !ballSeed ||
-            imageWidth <= 0 ||
-            imageHeight <= 0
-          ) {
-            return;
-          }
-          // Frames before the selected seed time may have produced an
-          // unassisted track. Reset prediction here so the user's chosen
-          // position is authoritative for the remainder of the video.
+          if (imageWidth <= 0 || imageHeight <= 0) return;
           await resetTracking(webviewRef);
-          const seedX =
-            ballSeed.x * (imageWidth / Math.max(1, ballSeed.frameWidth));
-          const seedY =
-            ballSeed.y * (imageHeight / Math.max(1, ballSeed.frameHeight));
-          const seedScale = imageWidth / Math.max(1, ballSeed.frameWidth);
+          const placement = scaleSelectionToFrame(
+            selection,
+            imageWidth,
+            imageHeight
+          );
           const seedDiameter =
-            Number.isFinite(ballSeed.pixelDiameter) && ballSeed.pixelDiameter! > 0
-              ? Math.max(3, ballSeed.pixelDiameter! * seedScale)
+            placement.pixelDiameter > 0
+              ? Math.max(3, placement.pixelDiameter)
               : Math.max(8, Math.min(imageWidth, imageHeight) / 40);
           await seedTracking(
             webviewRef,
-            ballSeed.id,
-            seedX,
-            seedY,
+            ball.id,
+            placement.x,
+            placement.y,
             seedDiameter,
             actualFrameIndex,
-            timeSec
+            timeSec,
+            selection.profile,
+            selection.sectionIndex
           );
+          activeSectionIndex = selection.sectionIndex;
           seedApplied = true;
+          hasPostSeedDetection = false;
         };
 
-        const applyUserSeed = async (
-          actualFrameIndex: number,
-          timeSec: number
-        ) => {
-          if (seedApplied || !ballSeed || timeSec < seedTimeSec) return;
-          await seedUserSelection(actualFrameIndex, timeSec);
-        };
-
+        /** Re-enters the current section after an engine restart. */
         const reseedLastDetection = async () => {
+          const selection =
+            activeSectionIndex === undefined
+              ? undefined
+              : selectionForSection(sectionSeeds, activeSectionIndex);
+          if (!selection) return;
           await resetTracking(webviewRef);
-          const lastDetection = tracking.frames[tracking.frames.length - 1];
-          if (!lastDetection) return;
+          const bounds = measurementTimeBounds(selection.sectionIndex);
+          const lastDetection = tracking.frames
+            .filter(
+              (frame) =>
+                frame.timeSec >= bounds.startSec &&
+                frame.timeSec < bounds.endSec
+            )
+            .pop();
+          const placement = scaleSelectionToFrame(
+            selection,
+            imageWidth,
+            imageHeight
+          );
+          // PXD2 is fixed for the section, so a recovery keeps it even when it
+          // resumes from the most recent tracked centre.
           await seedTracking(
             webviewRef,
             ball.id,
-            lastDetection.x,
-            lastDetection.y,
-            lastDetection.pixelDiameter,
-            lastDetection.frameIndex,
-            lastDetection.timeSec
+            lastDetection?.x ?? placement.x,
+            lastDetection?.y ?? placement.y,
+            Math.max(3, placement.pixelDiameter),
+            lastDetection?.frameIndex ?? 0,
+            lastDetection?.timeSec ?? bounds.startSec,
+            selection.profile,
+            selection.sectionIndex
           );
         };
 
@@ -906,17 +914,25 @@ export default function ProcessingScreen() {
               target.reload();
               await readyPromise;
               if (cancelledRef.current) return false;
+              const recoverySection = recoveryFrame
+                ? sectionAtTime(recoveryFrame.timeSec)
+                : undefined;
               if (
-                ballSeed &&
                 recoveryFrame &&
+                recoverySection &&
                 shouldReapplyUserSeedAfterRecovery({
                   seedApplied,
                   hasPostSeedDetection,
                   recoveryTimeSec: recoveryFrame.timeSec,
-                  seedTimeSec,
+                  seedTimeSec: measurementTimeBounds(
+                    recoverySection.sectionIndex
+                  ).startSec,
                 })
               ) {
-                await seedUserSelection(
+                // Nothing was tracked in this section yet, so restart it from
+                // its own anchor instead of an older section's last centre.
+                await beginSection(
+                  recoverySection,
                   recoveryFrame.actualFrameIndex,
                   recoveryFrame.timeSec
                 );
@@ -926,7 +942,6 @@ export default function ProcessingScreen() {
               visionReadyRef.current = true;
               visionFailureReasonRef.current = undefined;
               visionRecoveryCount++;
-              addQualityIssue("vision-engine-recovered");
               return true;
             } catch (error) {
               visionReadyRef.current = false;
@@ -964,7 +979,6 @@ export default function ProcessingScreen() {
             !(await recoverVisionEngine(1, currentActivityTotal()))
           ) {
             frameAnalysisInterruptedAt = 0;
-            addQualityIssue("frame-analysis-interrupted");
             stopExtraction = true;
             notifyFrames();
             return;
@@ -991,6 +1005,17 @@ export default function ProcessingScreen() {
               frameIndex: actualFrameIndex,
               timeSec,
             } = extracted[f];
+
+            // Frames in an anchor/gap period belong to no section. They are
+            // never analysed, so the ball being carried never enters a track.
+            const frameSection = sectionAtTime(timeSec);
+            if (!frameSection) {
+              await queueFrameDeletion(uri);
+              f++;
+              trackedCount = f;
+              continue;
+            }
+
             let detectionPayload:
               | Awaited<ReturnType<typeof detectBalls>>
               | undefined;
@@ -1013,7 +1038,13 @@ export default function ProcessingScreen() {
                 }
 
                 try {
-                  await applyUserSeed(actualFrameIndex, timeSec);
+                  if (frameSection.sectionIndex !== activeSectionIndex) {
+                    await beginSection(
+                      frameSection,
+                      actualFrameIndex,
+                      timeSec
+                    );
+                  }
                   setProcessingActivity(
                     "analyzing-frame",
                     f + 1,
@@ -1080,22 +1111,18 @@ export default function ProcessingScreen() {
                       frameIndex: actualFrameIndex,
                       timeSec,
                       regionId: sample.regionId,
-                      angleDeg: sample.angleDeg,
                       brightness: sample.brightness,
                       contrast: sample.contrast,
                       usableFraction: sample.usableFraction,
-                      registrationX: sample.registrationX,
-                      registrationY: sample.registrationY,
-                      registrationConfidence: sample.registrationConfidence,
-                      staticMaskedFraction: sample.staticMaskedFraction,
+                      baselineLuminance: sample.baselineLuminance,
+                      chromaDistance: sample.chromaDistance,
+                      chromaStable: sample.chromaStable,
                     });
                   }
                 }
                 for (const result of detectionPayload.results) {
                   if (result.detection) {
-                    if (seedApplied && timeSec >= seedTimeSec) {
-                      hasPostSeedDetection = true;
-                    }
+                    hasPostSeedDetection = true;
                     tracking.frames.push({
                       frameIndex: actualFrameIndex,
                       timeSec,
@@ -1131,7 +1158,6 @@ export default function ProcessingScreen() {
                 !visionReadyRef.current)
             ) {
               frameAnalysisInterruptedAt = actualFrameIndex;
-              addQualityIssue("frame-analysis-interrupted");
               stopExtraction = true;
               notifyFrames();
               break;
@@ -1178,23 +1204,7 @@ export default function ProcessingScreen() {
           ? tracking.frames.reduce((sum, frame) => sum + frame.confidence, 0) /
             detectedFrames
           : 0;
-      let discardedPreSeedDetections = 0;
-      if (ballSeed && seedTimeSec > 0) {
-        const authoritativeFrames = tracking.frames.filter(
-          (frame) => frame.timeSec >= seedTimeSec
-        );
-        discardedPreSeedDetections =
-          tracking.frames.length - authoritativeFrames.length;
-        tracking.frames = authoritativeFrames;
-        const authoritativeWater = waterStripSamples.filter(
-          (sample) => sample.timeSec >= seedTimeSec
-        );
-        waterStripSamples.splice(
-          0,
-          waterStripSamples.length,
-          ...authoritativeWater
-        );
-      }
+      const discardedPreSeedDetections = 0;
       const analysisDetectedFrames = tracking.frames.length;
 
       const commonDiagnosticDebug = (
@@ -1276,9 +1286,16 @@ export default function ProcessingScreen() {
           Math.round(averageTrackingConfidence * 1000) / 1000,
         physicalBallDiameter: ball.diameter,
         seedDiameterPx:
-          Number.isFinite(ballSeed?.pixelDiameter) && ballSeed!.pixelDiameter! > 0
-            ? Math.round(ballSeed!.pixelDiameter! * 10) / 10
+          ballSeed && ballSeed.pixelDiameter > 0
+            ? Math.round(ballSeed.pixelDiameter * 10) / 10
             : undefined,
+        circling2Sections: sectionSeeds.length,
+        circling2AnchorsSec: sectionSeeds.map(
+          (selection) => selection.anchorTimeSec
+        ),
+        circling2DiametersPx: sectionSeeds.map(
+          (selection) => Math.round(selection.pixelDiameter * 10) / 10
+        ),
         focalPx: Math.round(focalPx),
         focalYPx: Math.round(focalYPx),
         principalPointX: Math.round(cx * 10) / 10,
@@ -1326,22 +1343,24 @@ export default function ProcessingScreen() {
         ...extra,
       });
 
-      const finishDiagnosticOnly = async (options: {
-        issue: MeasurementQualityIssue;
+      /**
+       * Ends the run with whatever was measured. Analysis can stop short for
+       * plenty of ordinary reasons, and the app reports the numbers it managed
+       * to get rather than replacing them with a warning.
+       */
+      const finishWithAvailableResults = async (options?: {
+        stoppedAt?: string;
         T?: number;
         debug?: Record<string, unknown>;
       }) => {
-        addQualityIssue(options.issue);
         const resultId = await saveMeasurementResult({
-          analysisStatus: "diagnostic-only",
-          qualityIssues: qualityIssues.slice(),
-          ...(Number.isFinite(options.T) && options.T! > 0
-            ? { T: options.T }
+          ...(Number.isFinite(options?.T) && options!.T! > 0
+            ? { T: options!.T }
             : {}),
           points: [],
           debug: commonDiagnosticDebug({
-            analysisFailureCode: options.issue,
-            ...(options.debug ?? {}),
+            ...(options?.stoppedAt ? { stoppedAt: options.stoppedAt } : {}),
+            ...(options?.debug ?? {}),
           }),
         });
         clearProcessingActivity();
@@ -1357,8 +1376,8 @@ export default function ProcessingScreen() {
       };
 
       if (extracted.length < 4) {
-        await finishDiagnosticOnly({
-          issue: extractionFailure
+        await finishWithAvailableResults({
+          stoppedAt: extractionFailure
             ? "frame-extraction-interrupted"
             : "too-few-frames",
         });
@@ -1453,7 +1472,7 @@ export default function ProcessingScreen() {
       setTracking(tracking);
 
       if (tracking.frames.length === 0) {
-        await finishDiagnosticOnly({ issue: "ball-not-found" });
+        await finishWithAvailableResults({ stoppedAt: "ball-not-found" });
         return;
       }
 
@@ -1494,7 +1513,7 @@ export default function ProcessingScreen() {
         tracking.frames = tracking.frames.slice(0, trimEnd);
       }
       if (tracking.frames.length === 0) {
-        await finishDiagnosticOnly({ issue: "ball-track-static" });
+        await finishWithAvailableResults({ stoppedAt: "ball-track-static" });
         return;
       }
       // Drop low-confidence detections before any analysis. Refine fallback
@@ -1506,11 +1525,10 @@ export default function ProcessingScreen() {
       tracking.frames = tracking.frames.filter(
         (frame) => frame.confidence >= RELAXED_MIN_TRACKING_CONFIDENCE
       );
-      if (tracking.frames.length > strictConfidenceFrames) {
-        addQualityIssue("relaxed-tracking-confidence");
-      }
       if (tracking.frames.length === 0) {
-        await finishDiagnosticOnly({ issue: "low-tracking-confidence" });
+        await finishWithAvailableResults({
+          stoppedAt: "low-tracking-confidence",
+        });
         return;
       }
 
@@ -1529,11 +1547,8 @@ export default function ProcessingScreen() {
           f.pixelDiameter >= RELAXED_MIN_BALL_DIAMETER_PX &&
           f.pixelDiameter <= maxReasonableBallDiameterPx
       );
-      if (relaxedSizeFrameCount > 0) {
-        addQualityIssue("relaxed-ball-size");
-      }
       if (tracking.frames.length === 0) {
-        await finishDiagnosticOnly({ issue: "invalid-ball-size" });
+        await finishWithAvailableResults({ stoppedAt: "invalid-ball-size" });
         return;
       }
       const postFilterFrames = tracking.frames.length;
@@ -1558,12 +1573,84 @@ export default function ProcessingScreen() {
         verticalM: number;
         verticalSmoothedM: number;
         horizontalDistanceM: number;
+        qPx: number;
         lateralM: number;
         relativeRangeUncertainty: number;
         yWave: number;
         smoothedPixD: number;
       };
       const framesByMeasurement: AnalysisFrame[][] = [];
+      /**
+       * One fixed scale per section, taken from that section's Circling2
+       * anchor. PXD2 and P2 never change inside a section, so neither do the
+       * range and the metres-per-pixel used to convert its amplitude.
+       */
+      type SectionScale = {
+        rollRad: number;
+        pitchDownRad: number;
+        rangeM: number;
+        metresPerPixelAtBall: number;
+        anchorDiameterPx: number;
+      };
+      const sectionScales: (SectionScale | undefined)[] = [];
+
+      const buildSectionScale = (
+        sectionIndex: number,
+        orientation: Orientation
+      ): SectionScale | undefined => {
+        const selection = selectionForSection(sectionSeeds, sectionIndex);
+        if (!selection || imageWidth <= 0 || imageHeight <= 0) return undefined;
+        const placement = scaleSelectionToFrame(
+          selection,
+          imageWidth,
+          imageHeight
+        );
+        if (!(placement.pixelDiameter > 0)) return undefined;
+        const anchorIntrinsics = cameraIntrinsicsAt(
+          captureSidecar.calibration,
+          selection.anchorTimeSec,
+          imageWidth,
+          imageHeight
+        );
+        const sectionFocalX = anchorIntrinsics?.fx ?? focalPx;
+        const sectionFocalY = anchorIntrinsics?.fy ?? focalYPx;
+        const sectionCx = anchorIntrinsics?.cx ?? cx;
+        const sectionCy = anchorIntrinsics?.cy ?? cy;
+        try {
+          // Sphere/angular-size geometry on the fixed PXD2 (step 12).
+          const world = reconstructBallWorldPosition({
+            xPx: placement.x,
+            yPx: placement.y,
+            pixelDiameter: placement.pixelDiameter,
+            focalPx: sectionFocalX,
+            focalYPx: sectionFocalY,
+            principalX: sectionCx,
+            principalY: sectionCy,
+            physicalDiameterM: ball.diameter,
+            rollRad: orientation.roll,
+            pitchDownRad: orientation.pitchDown,
+          });
+          const focalGeometricPx = Math.sqrt(sectionFocalX * sectionFocalY);
+          const depthM = opticalDepthM(
+            world.rangeM,
+            placement.x,
+            placement.y,
+            sectionCx,
+            sectionCy,
+            sectionFocalX,
+            sectionFocalY
+          );
+          return {
+            rollRad: orientation.roll,
+            pitchDownRad: orientation.pitchDown,
+            rangeM: world.rangeM,
+            metresPerPixelAtBall: metresPerPixel(depthM, focalGeometricPx),
+            anchorDiameterPx: placement.pixelDiameter,
+          };
+        } catch {
+          return undefined;
+        }
+      };
 
       // Keep tracking continuously during the five-second move so the ball can
       // be reacquired at its new position. Every analysis operation is run
@@ -1575,6 +1662,12 @@ export default function ProcessingScreen() {
           (frame) =>
             frame.timeSec >= startSec && frame.timeSec < endSec
         );
+
+        // "the fixed phone roll/pitch": one orientation for the whole section.
+        const sectionOrientation = avgOrientationOverTimes(
+          windowFrames.map((frame) => frame.timeSec)
+        );
+        sectionScales[s] = buildSectionScale(s, sectionOrientation);
 
         let rejectedGeometryFrames = 0;
         const worldFrames = windowFrames.flatMap((frame) => {
@@ -1601,6 +1694,14 @@ export default function ProcessingScreen() {
             });
             return [{
               ...frame,
+              // Image motion projected onto real vertical, in pixels. This is
+              // q(t); the world position below is kept only so the stationary
+              // and splash filters can go on working in metres.
+              qPx: verticalImageSignal(
+                frame.x,
+                frame.y,
+                sectionOrientation.roll
+              ),
               verticalM: world.verticalDownM,
               horizontalDistanceM: world.horizontalDistanceM,
               lateralM: world.lateralM,
@@ -1611,9 +1712,6 @@ export default function ProcessingScreen() {
             return [];
           }
         });
-        if (rejectedGeometryFrames > 0) {
-          addQualityIssue("geometry-frame-rejections");
-        }
 
         const cleanResult = filterCleanStationaryFrames(worldFrames);
         let cleanFrames = cleanResult.frames;
@@ -1627,7 +1725,6 @@ export default function ProcessingScreen() {
           if (cleanFrames.length < MIN_FIT_SAMPLES) {
             cleanFrames = worldFrames;
           }
-          addQualityIssue("relaxed-stationary-filter");
         }
         if (cleanFrames.length === 0) {
           framesByMeasurement.push([]);
@@ -1643,8 +1740,17 @@ export default function ProcessingScreen() {
           FPS,
           POSITION_MEDIAN_WINDOW_SEC / 2
         );
+        const verticalPixelSmoothed = medianSmoothSamplesByTime(
+          cleanFrames.map((frame) => ({
+            frameIndex: frame.frameIndex,
+            timeSec: frame.timeSec,
+            y: frame.qPx,
+          })),
+          FPS,
+          POSITION_MEDIAN_WINDOW_SEC / 2
+        );
         const waveSamples = bandPassSamples(
-          verticalSmoothed,
+          verticalPixelSmoothed,
           FPS,
           {
             fastSigmaSec: WAVE_FAST_FILTER_SIGMA_SEC,
@@ -1687,7 +1793,6 @@ export default function ProcessingScreen() {
           analyzedFrames.length >= MIN_FIT_SAMPLES
         ) {
           framesByMeasurement.push(analyzedFrames);
-          addQualityIssue("relaxed-diameter-filter");
         } else {
           framesByMeasurement.push(diameterFilteredFrames);
         }
@@ -1710,14 +1815,13 @@ export default function ProcessingScreen() {
         referenceTemporalCoverage.durationSec < WAVE_MIN_PERIOD_SEC * 2 ||
         referenceTemporalCoverage.coverage < MIN_SEGMENT_TRACKING_COVERAGE
       ) {
-        addQualityIssue("weak-reference-coverage");
       }
       if (
         periodFrames.length < MIN_FIT_SAMPLES ||
         referenceTemporalCoverage.coverage < RELAXED_MIN_TRACKING_COVERAGE
       ) {
-        await finishDiagnosticOnly({
-          issue: "reference-track-unavailable",
+        await finishWithAvailableResults({
+          stoppedAt: "reference-track-unavailable",
           debug: {
             referenceCleanDurationSec:
               Math.round(referenceTemporalCoverage.durationSec * 10) / 10,
@@ -1751,7 +1855,6 @@ export default function ProcessingScreen() {
         spectralComponents = [];
       }
       if (spectralComponents.length === 0) {
-        addQualityIssue("relaxed-ball-period");
         try {
           spectralComponents = estimateDominantPeriods(spectrumSamples, FPS, {
             minPeriodSec: RELAXED_WAVE_MIN_PERIOD_SEC,
@@ -1767,9 +1870,21 @@ export default function ProcessingScreen() {
           spectralComponents = [];
         }
       }
-      const periodMeasurementBounds = measurementTimeBounds(
-        periodMeasurementIndex
-      );
+      let usedRelaxedWaterSpectrum = false;
+
+      /**
+       * Water-cell period fits for one section. Each of the 2x2 ROI cells
+       * carries its own brightness series, so every section produces up to
+       * four independent water period estimates.
+       */
+      const waterFitsForSection = (
+        sectionIndex: number,
+        sectionFrames: AnalysisFrame[],
+        coverage: { durationSec: number; coverage: number }
+      ): WaterCellPeriodFit[] => {
+      const periodMeasurementBounds = measurementTimeBounds(sectionIndex);
+      const periodFrames = sectionFrames;
+      const referenceTemporalCoverage = coverage;
       const acceptedReferenceFrameIndices = new Set(
         periodFrames.map((frame) => frame.frameIndex)
       );
@@ -1779,21 +1894,13 @@ export default function ProcessingScreen() {
           sample.timeSec < periodMeasurementBounds.endSec &&
           acceptedReferenceFrameIndices.has(sample.frameIndex)
       );
-      let usedRelaxedWaterSpectrum = false;
-      const waterStripFits: WaterStripPeriodFit[] = Array.from(
-        new Set(
-          referenceWaterStripSamples.map(
-            (sample) => sample.regionId + ":" + sample.angleDeg
-          )
-        )
+      // One fit per grid cell: four independent water period estimates.
+      const waterStripFits: WaterCellPeriodFit[] = Array.from(
+        new Set(referenceWaterStripSamples.map((sample) => sample.regionId))
       )
-        .map((key) => {
-          const separator = key.lastIndexOf(":");
-          const regionId = key.slice(0, separator);
-          const angleDeg = Number(key.slice(separator + 1));
+        .map((regionId) => {
           const angleSamples = referenceWaterStripSamples.filter(
-            (sample) =>
-              sample.regionId === regionId && sample.angleDeg === angleDeg
+            (sample) => sample.regionId === regionId
           );
           if (angleSamples.length < MIN_FIT_SAMPLES) return null;
           try {
@@ -1848,7 +1955,6 @@ export default function ProcessingScreen() {
             );
             return {
               regionId,
-              angleDeg,
               period: component.period,
               frequency: component.frequency,
               confidence: component.confidence,
@@ -1867,7 +1973,6 @@ export default function ProcessingScreen() {
             fit
           ): fit is {
             regionId: string;
-            angleDeg: number;
             period: number;
             frequency: number;
             confidence: number;
@@ -1878,61 +1983,94 @@ export default function ProcessingScreen() {
             splitPeriodDifferenceSec: number;
           } => fit !== null
         );
-      let bestWaterStripFit = selectBestWaterStripFit(waterStripFits);
-      if (!bestWaterStripFit) {
-        bestWaterStripFit = selectRelaxedWaterStripFit(waterStripFits);
-        if (bestWaterStripFit) addQualityIssue("relaxed-water-period");
-      }
-      if (usedRelaxedWaterSpectrum && bestWaterStripFit) {
-        addQualityIssue("relaxed-water-period");
-      }
+        return waterStripFits;
+      };
 
-      if (
-        spectralComponents.length === 0 &&
-        bestWaterStripFit &&
-        spectrumSamples.length >= MIN_FIT_SAMPLES
-      ) {
-        try {
-          const waterLockedFit = fitSineAtFrequency(
-            spectrumSamples,
-            FPS,
-            bestWaterStripFit.frequency
-          );
-          if (waterLockedFit.amplitude > 0) {
-            const cycleCount =
-              referenceTemporalCoverage.durationSec /
-              bestWaterStripFit.period;
-            spectralComponents = [{
-              period: bestWaterStripFit.period,
-              frequency: bestWaterStripFit.frequency,
-              amplitude: waterLockedFit.amplitude,
-              power: waterLockedFit.amplitude ** 2,
-              powerShare: 1,
-              confidence:
-                waterLockedFit.confidence *
-                referenceTemporalCoverage.coverage,
-              cycleCount,
-              cycleConfidence: Math.min(1, cycleCount / 2),
-              periodUncertaintySec:
-                bestWaterStripFit.periodUncertaintySec ??
-                WAVE_PERIOD_STEP_SEC,
-              splitPeriodDifferenceSec:
-                bestWaterStripFit.splitPeriodDifferenceSec ?? 0,
-              temporalCoverage: referenceTemporalCoverage.coverage,
-            }];
-            addQualityIssue("water-supported-ball-period");
-          }
-        } catch {
-          spectralComponents = [];
+      // Step 16 measures water in every section. Only section 1 feeds the
+      // period selection today; step 17 is what combines the rest.
+      const waterFitsBySection: WaterCellPeriodFit[][] = [];
+      for (let s = 0; s < numSegments; s++) {
+        const sectionFrames = framesByMeasurement[s] ?? [];
+        if (sectionFrames.length < MIN_FIT_SAMPLES) {
+          waterFitsBySection.push([]);
+          continue;
         }
+        waterFitsBySection.push(
+          waterFitsForSection(
+            s,
+            sectionFrames,
+            assessTemporalCoverage(
+              sectionFrames.map((frame) => ({
+                frameIndex: frame.frameIndex,
+                timeSec: frame.timeSec,
+                y: frame.yWave,
+              })),
+              FPS
+            )
+          )
+        );
       }
+      const waterStripFits = waterFitsBySection[periodMeasurementIndex] ?? [];
+      const referenceWaterStripSamples = waterStripSamples.filter(
+        (sample) =>
+          sample.timeSec >=
+            measurementTimeBounds(periodMeasurementIndex).startSec &&
+          sample.timeSec <
+            measurementTimeBounds(periodMeasurementIndex).endSec
+      );
 
-      if (spectralComponents.length === 0) {
-        await finishDiagnosticOnly({
-          issue: "period-unavailable",
+      /**
+       * Step 17: the four grid-cell periods plus the ball period, combined
+       * into one number. Strength is what each detector actually had to go on
+       * — how well the sine fitted, and for water how much clean water the
+       * cell could see.
+       */
+      const sectionPeriodEstimates = (
+        sectionIndex: number,
+        ballComponentForSection?: {
+          period: number;
+          confidence: number;
+          powerShare: number;
+        }
+      ): PeriodEstimate[] => {
+        const estimates: PeriodEstimate[] = (
+          waterFitsBySection[sectionIndex] ?? []
+        ).map((fit) => ({
+          source: fit.regionId ?? "water",
+          period: fit.period,
+          strength: Math.max(
+            0,
+            fit.confidence * fit.meanUsableFraction
+          ),
+        }));
+        if (ballComponentForSection) {
+          estimates.push({
+            source: "ball",
+            period: ballComponentForSection.period,
+            strength: Math.max(
+              0,
+              ballComponentForSection.confidence *
+                ballComponentForSection.powerShare
+            ),
+          });
+        }
+        return estimates;
+      };
+
+      const ballComponent = spectralComponents[0];
+      const referenceEstimates = sectionPeriodEstimates(
+        periodMeasurementIndex,
+        ballComponent
+      );
+      const periodConsensus: PeriodConsensus | null = combinePeriodEstimates(
+        referenceEstimates
+      );
+
+      if (!periodConsensus) {
+        await finishWithAvailableResults({
+          stoppedAt: "period-unavailable",
           debug: {
-            referenceDiameterPx:
-              Math.round(referenceDiameterPx * 10) / 10,
+            referenceDiameterPx: Math.round(referenceDiameterPx * 10) / 10,
             referenceCleanDurationSec:
               Math.round(referenceTemporalCoverage.durationSec * 10) / 10,
             referenceTemporalCoverage:
@@ -1942,56 +2080,24 @@ export default function ProcessingScreen() {
         return;
       }
 
-      const ballComponent = spectralComponents[0];
-      const ballPeriod = ballComponent.period;
+      const ballPeriod = ballComponent?.period ?? periodConsensus.period;
+      const calculationPeriod = periodConsensus.period;
       if (
+        ballComponent &&
         ballComponent.cycleCount < MIN_COMPLETE_WAVE_CYCLES
       ) {
-        addQualityIssue("relaxed-ball-period");
       }
-      const supportedWaterStripFits = bestWaterStripFit
-        ? waterFitsSupportingSelection(waterStripFits, bestWaterStripFit)
-        : [];
-      const usableWaterFits =
-        supportedWaterStripFits.length > 0
-          ? supportedWaterStripFits
-          : bestWaterStripFit
-            ? [bestWaterStripFit]
-            : [];
-      const periodResolution = bestWaterStripFit
-        ? selectJointCalculationPeriod(
-            spectralComponents.map((component) => ({
-              period: component.period,
-              confidence: component.confidence,
-              powerShare: component.powerShare,
-              periodUncertaintySec: component.periodUncertaintySec,
-            })),
-            usableWaterFits.map((fit) => ({
-              period: fit.period,
-              confidence: fit.confidence * fit.meanUsableFraction,
-              periodUncertaintySec: fit.periodUncertaintySec,
-            }))
-          )
-        : {
-            period: ballPeriod,
-            differenceRatio: NaN,
-            usedAverage: false,
-            selectionMethod: "ball" as const,
-            confidence: ballComponent.confidence * 0.6,
-          };
-      const calculationPeriod = periodResolution.period;
-      const periodEvidenceDisagrees = Boolean(
-        bestWaterStripFit &&
-          !ballSpectrumAndStripPeriodAgree(
-            spectralComponents.map((component) => component.period),
-            bestWaterStripFit.period
-          )
+      const waterEstimateCount = referenceEstimates.filter(
+        (estimate) => estimate.source !== "ball"
+      ).length;
+      // Every section combines its own five numbers, so the reference result
+      // can be read against the rest of the recording.
+      const consensusBySection = framesByMeasurement.map((_frames, index) =>
+        combinePeriodEstimates(
+          sectionPeriodEstimates(index, index === 0 ? ballComponent : undefined)
+        )
       );
-      if (!bestWaterStripFit) {
-        addQualityIssue("water-period-unavailable");
-      } else if (periodEvidenceDisagrees) {
-        addQualityIssue("period-disagreement");
-      }
+
       let diagnosticPeriodCandidates: ReturnType<
         typeof estimateDiagnosticPeriodCandidates
       > = [];
@@ -2012,52 +2118,14 @@ export default function ProcessingScreen() {
         // Diagnostics must never affect the selected calculation period.
         diagnosticPeriodCandidates = [];
       }
-      const closestCalculationComponent = spectralComponents.reduce(
-        (closest, component) =>
-          Math.abs(component.period - calculationPeriod) <
-          Math.abs(closest.period - calculationPeriod)
-            ? component
-            : closest
-      );
-      const rawCalculationComponents = [
-        {
-          ...closestCalculationComponent,
-          period: calculationPeriod,
-          frequency: 1 / calculationPeriod,
-          confidence:
-            periodResolution.confidence ?? spectralComponents[0].confidence,
-        },
-        ...spectralComponents.filter(
-          (component) =>
-            component !== closestCalculationComponent &&
-            Math.abs(component.period - calculationPeriod) >= 0.5 &&
-            periodDifferenceRatio(component.period, calculationPeriod) >= 0.08
-        ),
-      ].slice(0, 3);
-      const calculationPower = rawCalculationComponents.reduce(
-        (sum, component) => sum + component.powerShare,
-        0
-      );
-      const calculationComponents = rawCalculationComponents.map(
-        (component) => ({
-          ...component,
-          powerShare:
-            calculationPower > 0
-              ? component.powerShare / calculationPower
-              : 1 / rawCalculationComponents.length,
-        })
-      );
-      type SegmentComponent = {
-        period: number;
-        amplitudeM: number;
-        weight: number;
-        confidence: number;
-      };
       type Segment = {
         measurementIndex: number;
         period: number;
         periodConf: number;
         amplitudeM: number;
+        amplitudePx: number;
+        rangeM: number;
+        metresPerPixel: number;
         distanceM: number;
         frameIndex: number;
         medPixD: number;
@@ -2066,12 +2134,8 @@ export default function ProcessingScreen() {
         rollDeg: number;
         cleanDurationSec: number;
         temporalCoverage: number;
-        components: SegmentComponent[];
       };
       const segments: Segment[] = [];
-      let referenceSupportedCalculationComponents:
-        | typeof calculationComponents
-        | undefined;
 
       for (let s = 0; s < numSegments; s++) {
         const segmentFrames = framesByMeasurement[s] ?? [];
@@ -2097,9 +2161,6 @@ export default function ProcessingScreen() {
         ) {
           continue;
         }
-        if (!passesStrictSegmentEvidence) {
-          addQualityIssue("relaxed-segment-coverage");
-        }
 
         // MAD-based outlier reject on pixel diameter: kill splash /
         // partial-occlusion frames before they bias either distance
@@ -2115,7 +2176,6 @@ export default function ProcessingScreen() {
         );
         if (filteredFrames.length < MIN_FIT_SAMPLES) {
           filteredFrames = segmentFrames;
-          addQualityIssue("relaxed-diameter-filter");
         }
 
         const segmentSamples = filteredFrames.map((frame) => ({
@@ -2124,29 +2184,16 @@ export default function ProcessingScreen() {
           y: frame.yWave,
         }));
 
-        // A multi-sine model uses an offset, a drift, and two coefficients per
-        // frequency. Sparse segments therefore fit only the strongest number
-        // of components that the available samples can support.
-        const maxComponentsForFrames = Math.max(
-          1,
-          Math.floor((segmentSamples.length - 3) / 2)
-        );
-        const availableCalculationComponents =
-          s === 0
-            ? calculationComponents
-            : referenceSupportedCalculationComponents;
-        if (!availableCalculationComponents?.length) continue;
-        const segmentCalculationComponents =
-          availableCalculationComponents.slice(0, maxComponentsForFrames);
-        const segmentComponentFrequencies = segmentCalculationComponents.map(
-          (component) => component.frequency
-        );
+        const scale = sectionScales[s];
+        if (!scale) continue;
+        // One agreed period for the whole measurement, so every section is
+        // fitted at the same frequency and their amplitudes are comparable.
         let fit;
         try {
-          fit = fitMultiSineAtFrequencies(
+          fit = fitSineAtFrequency(
             segmentSamples,
             FPS,
-            segmentComponentFrequencies
+            1 / calculationPeriod
           );
         } catch {
           continue;
@@ -2159,30 +2206,19 @@ export default function ProcessingScreen() {
           filteredFrames.map((frame) => frame.timeSec)
         );
 
-        const components = fit.components.flatMap((component, idx) => {
-          const sourceComponent = segmentCalculationComponents[idx];
-          return Number.isFinite(component.amplitude) && component.amplitude > 0
-            ? [{
-                period: sourceComponent.period,
-                amplitudeM: component.amplitude,
-                weight: sourceComponent.powerShare,
-                confidence: fit.confidence,
-              }]
-            : [];
-        });
-        if (s === 0) {
-          referenceSupportedCalculationComponents =
-            segmentCalculationComponents.filter((sourceComponent) =>
-              components.some(
-                (component) =>
-                  Math.abs(component.period - sourceComponent.period) < 0.001
-              )
-            );
-        }
-        const amplitudeM = components[0]?.amplitudeM ?? 0;
-        const distanceM = median(
-          filteredFrames.map((frame) => frame.horizontalDistanceM)
+        // Apx -> Am, using this section's fixed metres-per-pixel and the
+        // camera-geometry correction for the downward tilt.
+        const amplitudePx = Number.isFinite(fit.amplitude)
+          ? fit.amplitude
+          : 0;
+        const amplitudeM = pixelAmplitudeToMetres(
+          amplitudePx,
+          scale.metresPerPixelAtBall,
+          scale.pitchDownRad
         );
+        // Step 12: the range comes from RD1, the fixed PXD2 and the focal
+        // information, not from the per-frame tracked diameter.
+        const distanceM = scale.rangeM;
         if (
           !Number.isFinite(amplitudeM) ||
           amplitudeM <= 0 ||
@@ -2195,9 +2231,11 @@ export default function ProcessingScreen() {
         segments.push({
           measurementIndex: s,
           period: calculationPeriod,
-          periodConf:
-            fit.confidence * segmentCalculationComponents[0].powerShare,
+          periodConf: fit.confidence,
           amplitudeM,
+          amplitudePx,
+          rangeM: scale.rangeM,
+          metresPerPixel: scale.metresPerPixelAtBall,
           distanceM,
           frameIndex: filteredFrames[0].frameIndex,
           medPixD,
@@ -2206,7 +2244,6 @@ export default function ProcessingScreen() {
           rollDeg: (angles.roll * 180) / Math.PI,
           cleanDurationSec: segmentTemporal.durationSec,
           temporalCoverage: segmentTemporal.coverage,
-          components,
         });
       }
 
@@ -2214,8 +2251,8 @@ export default function ProcessingScreen() {
         (segment) => segment.measurementIndex === 0
       );
       if (segments.length === 0 || !referenceSegment) {
-        await finishDiagnosticOnly({
-          issue: "reference-amplitude-unavailable",
+        await finishWithAvailableResults({
+          stoppedAt: "reference-amplitude-unavailable",
           T: calculationPeriod,
           debug: {
             segmentCount: segments.length,
@@ -2238,61 +2275,64 @@ export default function ProcessingScreen() {
                 cycleCount: candidate.cycleCount,
               })),
             },
-            waterStrip: bestWaterStripFit
-              ? {
-                  angleDeg: bestWaterStripFit.angleDeg,
-                  period: bestWaterStripFit.period,
-                  confidence: bestWaterStripFit.confidence,
-                  cycleCount: bestWaterStripFit.cycleCount,
-                  samples: bestWaterStripFit.samples,
-                  usableFraction: bestWaterStripFit.meanUsableFraction,
-                  regionId: bestWaterStripFit.regionId,
-                  supportingRegions: bestWaterStripFit.supportingRegions,
-                }
-              : null,
             calculationPeriod,
-            periodSelectionMethod: periodResolution.selectionMethod,
-            ...(Number.isFinite(periodResolution.differenceRatio)
-              ? { periodDifferenceRatio: periodResolution.differenceRatio }
-              : {}),
-            periodAgreementLimit: BALL_STRIP_AGREEMENT_TOLERANCE,
+            periodConsensus: {
+              period: Math.round(periodConsensus.period * 1000) / 1000,
+              spread: Math.round(periodConsensus.spread * 1000) / 1000,
+              accepted: periodConsensus.accepted.map((estimate) => ({
+                source: estimate.source,
+                period: Math.round(estimate.period * 100) / 100,
+                strength: Math.round(estimate.strength * 1000) / 1000,
+              })),
+              rejected: periodConsensus.rejected.map((estimate) => ({
+                source: estimate.source,
+                period: Math.round(estimate.period * 100) / 100,
+                reason: estimate.reason,
+                ratio: Math.round(estimate.ratioToConsensus * 100) / 100,
+              })),
+            },
+            periodAgreementLimit: PERIOD_AGREEMENT_TOLERANCE,
           },
         });
         return;
       }
 
-      if (segments.length < numSegments) {
-        addQualityIssue("partial-segments");
-      }
 
       setProgress(95);
 
       // Segment 1 is the offshore/reference window: T and As come from it,
       // and shoaling distances are reported relative to its anchor.
       const period = referenceSegment.period;
+      // Confidence in T reflects how many independent estimates survived and
+      // how tightly they agreed, not just how well one detector fitted.
+      const consensusAgreement = Math.max(
+        0,
+        1 - periodConsensus.spread / PERIOD_AGREEMENT_TOLERANCE
+      );
+      const consensusBreadth = Math.min(
+        1,
+        periodConsensus.accepted.length / 3
+      );
       const detectorPeriodConfidence =
-        periodResolution.confidence ??
-        (bestWaterStripFit
-          ? combinePeriodConfidence(
-              ballComponent.confidence,
-              bestWaterStripFit.confidence,
-              periodResolution.differenceRatio
-            )
-          : ballComponent.confidence * 0.6);
+        (periodConsensus.strength /
+          Math.max(1e-6, periodConsensus.accepted.length)) *
+        (0.5 + 0.25 * consensusAgreement + 0.25 * consensusBreadth);
       const periodConfidence = Math.min(
-        referenceSegment.periodConf,
-        detectorPeriodConfidence
+        1,
+        Math.max(
+          0,
+          Math.min(referenceSegment.periodConf, detectorPeriodConfidence)
+        )
       );
       const refAmp = referenceSegment.amplitudeM;
       const anchorDist = referenceSegment.distanceM;
       if (!Number.isFinite(refAmp) || refAmp <= 0) {
-        await finishDiagnosticOnly({
-          issue: "reference-amplitude-unavailable",
+        await finishWithAvailableResults({
+          stoppedAt: "reference-amplitude-unavailable",
           T: period,
           debug: {
             segmentCount: segments.length,
             calculationPeriod,
-            periodSelectionMethod: periodResolution.selectionMethod,
           },
         });
         return;
@@ -2336,49 +2376,23 @@ export default function ProcessingScreen() {
           ? Number(params.cameraZoom)
           : NaN;
 
-      const referenceComponents = referenceSegment.components;
-      const referenceComponentPayloads = referenceComponents.map(
-        (component) => ({
-          period: component.period,
-          amplitude: component.amplitudeM,
-          weight: component.weight,
-          confidence: component.confidence,
-        })
-      );
       const points = segments.map((s) => ({
+        section: s.measurementIndex + 1,
         distance: Math.round((anchorDist - s.distanceM) * 10) / 10,
         amplitude: s.amplitudeM,
+        rangeM: Math.round(s.rangeM * 100) / 100,
         period: s.period,
         periodConf: s.periodConf,
-        components: attachReferenceComponentAmplitudes(
-          s.components.map((component) => ({
-            period: component.period,
-            amplitude: component.amplitudeM,
-            weight: component.weight,
-            confidence: component.confidence,
-          })),
-          referenceComponentPayloads
-        ),
       }));
 
-      const componentSummary = (
-        referenceSupportedCalculationComponents ?? calculationComponents
-      )
+      const componentSummary = periodConsensus.accepted
         .map(
-          (component) =>
-            fmtNum(component.period, 1) +
-            "s " +
-            fmtNum(component.powerShare * 100, 0) +
-            "%"
+          (estimate) =>
+            estimate.source + " " + fmtNum(estimate.period, 1) + "s"
         )
         .join(", ");
-      const selectedWaterDiagnosticSamples = bestWaterStripFit
-        ? referenceWaterStripSamples.filter(
-            (sample) =>
-              sample.regionId === bestWaterStripFit.regionId &&
-              sample.angleDeg === bestWaterStripFit.angleDeg
-          )
-        : [];
+      // Water diagnostics now describe the whole 2x2 grid, not one chosen cell.
+      const waterCellSamples = referenceWaterStripSamples;
       const meanOptional = (
         values: (number | undefined)[]
       ): number | undefined => {
@@ -2405,6 +2419,29 @@ export default function ProcessingScreen() {
         rejectedFrames,
         leftoverFrames,
         referenceDiameterPx: Math.round(referenceDiameterPx * 10) / 10,
+        amplitudeModel: "fixed-pxd2-vertical-projection",
+        waterRoiModel: "p2-centred-fifth-width-2x2",
+        waterCellsBySection: waterFitsBySection.map((fits, index) => ({
+          section: index + 1,
+          cells: fits.length,
+          periods: fits.map((fit) => Math.round(fit.period * 100) / 100),
+        })),
+        rangeModel: "sphere-angular-size-fixed-pxd2",
+        sectionScales: segments.map((segment) => ({
+          section: segment.measurementIndex + 1,
+          rangeM: Math.round(segment.rangeM * 100) / 100,
+          anchorDiameterPx:
+            Math.round(
+              (sectionScales[segment.measurementIndex]?.anchorDiameterPx ?? 0) *
+                10
+            ) / 10,
+          metresPerPixel:
+            Math.round(segment.metresPerPixel * 1e6) / 1e6,
+          amplitudePx: Math.round(segment.amplitudePx * 100) / 100,
+          amplitudeCm: Math.round(segment.amplitudeM * 1000) / 10,
+          pitchDeg: Math.round(segment.pitchDeg * 10) / 10,
+          rollDeg: Math.round(segment.rollDeg * 10) / 10,
+        })),
         referencePitchDeg:
           Math.round(referenceSegment.pitchDeg * 10) / 10,
         referenceRollDeg: Math.round(referenceSegment.rollDeg * 10) / 10,
@@ -2430,48 +2467,71 @@ export default function ProcessingScreen() {
           })),
         },
         waterStrip:
-          bestWaterStripFit !== null
+          waterStripFits.length > 0
             ? {
-                angleDeg: bestWaterStripFit.angleDeg,
-                period: Math.round(bestWaterStripFit.period * 100) / 100,
+                cells: waterStripFits.length,
+                periods: waterStripFits.map(
+                  (fit) => Math.round(fit.period * 100) / 100
+                ),
                 confidence:
-                  Math.round(bestWaterStripFit.confidence * 100) / 100,
-                cycleCount: Math.floor(bestWaterStripFit.cycleCount),
-                regionId: bestWaterStripFit.regionId,
-                supportingRegions: bestWaterStripFit.supportingRegions,
-                periodUncertaintySec: bestWaterStripFit.periodUncertaintySec,
-                samples: bestWaterStripFit.samples,
+                  Math.round(
+                    (waterStripFits.reduce(
+                      (sum, fit) => sum + fit.confidence,
+                      0
+                    ) /
+                      waterStripFits.length) *
+                      100
+                  ) / 100,
+                samples: waterStripFits.reduce(
+                  (sum, fit) => sum + fit.samples,
+                  0
+                ),
                 usableFraction:
-                  Math.round(bestWaterStripFit.meanUsableFraction * 100) /
-                  100,
-                registrationConfidence: meanOptional(
-                  selectedWaterDiagnosticSamples.map(
-                    (sample) => sample.registrationConfidence
-                  )
+                  Math.round(
+                    (waterStripFits.reduce(
+                      (sum, fit) => sum + fit.meanUsableFraction,
+                      0
+                    ) /
+                      waterStripFits.length) *
+                      100
+                  ) / 100,
+                baselineLuminance: meanOptional(
+                  waterCellSamples.map((sample) => sample.baselineLuminance)
                 ),
-                registrationX: meanOptional(
-                  selectedWaterDiagnosticSamples.map(
-                    (sample) => sample.registrationX
-                  )
+                chromaDistance: meanOptional(
+                  waterCellSamples.map((sample) => sample.chromaDistance)
                 ),
-                registrationY: meanOptional(
-                  selectedWaterDiagnosticSamples.map(
-                    (sample) => sample.registrationY
-                  )
-                ),
-                staticMaskedFraction: meanOptional(
-                  selectedWaterDiagnosticSamples.map(
-                    (sample) => sample.staticMaskedFraction
-                  )
-                ),
+                chromaStableFraction:
+                  waterCellSamples.length > 0
+                    ? waterCellSamples.filter(
+                        (sample) => sample.chromaStable !== false
+                      ).length / waterCellSamples.length
+                    : undefined,
               }
             : null,
         calculationPeriod: Math.round(calculationPeriod * 1000) / 1000,
-        periodSelectionMethod: periodResolution.selectionMethod,
-        ...(Number.isFinite(periodResolution.differenceRatio)
-          ? { periodDifferenceRatio: periodResolution.differenceRatio }
-          : {}),
-        periodAgreementLimit: BALL_STRIP_AGREEMENT_TOLERANCE,
+        periodConsensus: {
+          period: Math.round(periodConsensus.period * 1000) / 1000,
+          spread: Math.round(periodConsensus.spread * 1000) / 1000,
+          accepted: periodConsensus.accepted.map((estimate) => ({
+            source: estimate.source,
+            period: Math.round(estimate.period * 100) / 100,
+            strength: Math.round(estimate.strength * 1000) / 1000,
+          })),
+          rejected: periodConsensus.rejected.map((estimate) => ({
+            source: estimate.source,
+            period: Math.round(estimate.period * 100) / 100,
+            reason: estimate.reason,
+            ratio: Math.round(estimate.ratioToConsensus * 100) / 100,
+          })),
+        },
+        periodBySection: consensusBySection.map((consensus, index) => ({
+          section: index + 1,
+          period: consensus ? Math.round(consensus.period * 100) / 100 : null,
+          accepted: consensus ? consensus.accepted.length : 0,
+          rejected: consensus ? consensus.rejected.length : 0,
+        })),
+        periodAgreementLimit: PERIOD_AGREEMENT_TOLERANCE,
         referenceAmplitude: Math.round(refAmp * 10000) / 10000,
         referenceCleanDurationSec:
           Math.round(referenceSegment.cleanDurationSec * 10) / 10,
@@ -2479,20 +2539,11 @@ export default function ProcessingScreen() {
           Math.round(referenceSegment.temporalCoverage * 1000) / 1000,
       };
       const debug = commonDiagnosticDebug(resultSpecificDebug);
-      if (periodEvidenceDisagrees) {
-        // Contradictory independent period measurements are useful
-        // diagnostics, but not sufficient evidence for a defensible depth.
-        await finishDiagnosticOnly({
-          issue: "period-disagreement",
-          debug: resultSpecificDebug,
-        });
-        return;
-      }
+      // Disagreement between detectors is now resolved by the consensus rather
+      // than blocking the run: an incompatible or harmonic estimate is thrown
+      // out and recorded, and the survivors are averaged. A hard stop here
+      // would defeat the point of measuring five signals.
       const resultId = await saveMeasurementResult({
-        analysisStatus: qualityIssues.length > 0 ? "low-quality" : "complete",
-        ...(qualityIssues.length > 0
-          ? { qualityIssues: qualityIssues.slice() }
-          : {}),
         T: period,
         Tconf: periodConfidence,
         As: refAmp,
@@ -2566,12 +2617,7 @@ export default function ProcessingScreen() {
         } catch {}
         nativeReaderSessionId = undefined;
       }
-      const uris = [
-        ...ownedTempUrisRef.current,
-        videoUri,
-        motionUriParam,
-        seedThumbnailUri,
-      ];
+      const uris = [...ownedTempUrisRef.current, videoUri, motionUriParam];
       ownedTempUrisRef.current.clear();
       await deleteLocalFilesQuietly(uris);
     }
@@ -2675,9 +2721,6 @@ export default function ProcessingScreen() {
               <Text style={styles.statCount}>
                 {tracking.frames.length}/{extractedFrameCount}
               </Text>
-              <Text style={[styles.statConf, tracking.frames.length < 4 && styles.statWarn]}>
-                {tracking.frames.length >= 4 ? t("processing.stat_ok") : t("processing.stat_low")}
-              </Text>
             </View>
           </View>
         )}
@@ -2744,8 +2787,6 @@ const styles = StyleSheet.create({
   statDot: { width: 10, height: 10, borderRadius: 5 },
   statName: { color: "#c8d6e5", fontSize: 13, fontWeight: "500", flex: 1 },
   statCount: { color: "#5a7a9a", fontSize: 12 },
-  statConf: { color: "#1D9E75", fontSize: 12, fontWeight: "600", width: 28, textAlign: "right" },
-  statWarn: { color: "#ef9f27" },
   summaryBox: {
     width: "100%", backgroundColor: "#111e2e",
     borderWidth: 1, borderColor: "#1e2d42",

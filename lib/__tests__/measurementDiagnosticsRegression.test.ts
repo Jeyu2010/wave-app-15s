@@ -4,12 +4,12 @@ const processingSource = fs.readFileSync("app/processing.tsx", "utf8");
 const resultsSource = fs.readFileSync("app/results.tsx", "utf8");
 
 describe("measurement diagnostics construction", () => {
-  test("complete and low-quality results inherit common performance diagnostics", () => {
+  test("partial and full results inherit common performance diagnostics", () => {
     const commonStart = processingSource.indexOf(
       "const commonDiagnosticDebug = ("
     );
     const commonEnd = processingSource.indexOf(
-      "const finishDiagnosticOnly",
+      "const finishWithAvailableResults",
       commonStart
     );
     const resultStart = processingSource.indexOf(
@@ -39,7 +39,40 @@ describe("measurement diagnostics construction", () => {
     expect(resultBlock).toContain("missingFrames,");
     expect(resultBlock).toContain("rejectedFrames,");
     expect(resultBlock).toContain("leftoverFrames,");
-    expect(processingSource).toContain("debug: resultSpecificDebug,");
+  });
+
+  test("per-section values are joined by section number, not by position", () => {
+    // Points are sorted for display, so a positional join would silently
+    // pair a section's depth with another section's range and tilt.
+    expect(processingSource).toContain("section: s.measurementIndex + 1,");
+    expect(processingSource).toContain("section: segment.measurementIndex + 1,");
+    expect(resultsSource).toContain("(item) => item.section === section");
+    expect(resultsSource).toContain(".sort((a, b) => a.section - b.section)");
+  });
+
+  test("the results page reports every value collected per section", () => {
+    for (const key of [
+      "results.section_range",
+      "results.section_amplitude",
+      "results.section_pixel_swing",
+      "results.section_period",
+      "results.section_ball_pixels",
+      "results.section_scale",
+      "results.section_tilt",
+      "results.section_water_periods",
+    ]) {
+      expect(resultsSource).toContain(key);
+    }
+  });
+
+  test("no warning or status machinery survives in the payload", () => {
+    expect(processingSource).not.toContain("addQualityIssue");
+    expect(processingSource).not.toContain("analysisStatus");
+    expect(processingSource).not.toContain("qualityIssues");
+    expect(resultsSource).not.toContain("qualityIssues");
+    expect(resultsSource).not.toContain("analysisStatus");
+    // Analysis that stops short still records where it stopped, as data.
+    expect(processingSource).toContain("stoppedAt:");
   });
 
   test("new payloads omit obsolete aliases while legacy results remain readable", () => {
@@ -54,7 +87,6 @@ describe("measurement diagnostics construction", () => {
     expect(resultsSource).toContain(
       "debug.rejectedFrames ?? debug.lowConfidenceRejected"
     );
-    expect(resultsSource).toContain("debug?.usedAveragePeriod === true");
     expect(resultsSource).toContain("return debug.focalSource;");
   });
 
