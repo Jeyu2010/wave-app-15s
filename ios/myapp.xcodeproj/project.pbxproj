@@ -15,13 +15,13 @@
 		524CAB1C3501430CB7E7ADCA /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = A8E7BD24AAC148068B9442E5 /* InfoPlist.strings */; };
 		768BD80161653858133C9C2E /* ExpoModulesProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 16853EB64798729D5149ACBF /* ExpoModulesProvider.swift */; };
 		7AC10B3C94864596B4A4F6A4 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = 0B397F97A6164F47BC90CFDD /* InfoPlist.strings */; };
+		A1B2C3D40123456789ABCDEF /* WaveDepthCameraZoom.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D60123456789ABCDEF /* WaveDepthCameraZoom.swift */; };
+		A1B2C3D50123456789ABCDEF /* WaveDepthCameraZoomBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D70123456789ABCDEF /* WaveDepthCameraZoomBridge.m */; };
+		A1B2C3D80123456789ABCDEF /* WaveDepthCaptureView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D90123456789ABCDEF /* WaveDepthCaptureView.swift */; };
 		B6C94FE8E1C04CD5A915DED0 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = C7FACFDCB1FD4A94A5729AEB /* InfoPlist.strings */; };
 		BB2F792D24A3F905000567C9 /* Expo.plist in Resources */ = {isa = PBXBuildFile; fileRef = BB2F792C24A3F905000567C9 /* Expo.plist */; };
 		BE5352FE661E4C558C5B1203 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = 85BB8A5D46E04AC4B8AB14F1 /* InfoPlist.strings */; };
 		F11748422D0307B40044C1D9 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = F11748412D0307B40044C1D9 /* AppDelegate.swift */; };
-		A1B2C3D40123456789ABCDEF /* WaveDepthCameraZoom.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D60123456789ABCDEF /* WaveDepthCameraZoom.swift */; };
-		A1B2C3D50123456789ABCDEF /* WaveDepthCameraZoomBridge.m in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D70123456789ABCDEF /* WaveDepthCameraZoomBridge.m */; };
-		A1B2C3D80123456789ABCDEF /* WaveDepthCaptureView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D90123456789ABCDEF /* WaveDepthCaptureView.swift */; };
 		F7C3DDC0EE6E42AAB349CC94 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = 3CBEE768E8A54E46B05DEBCC /* InfoPlist.strings */; };
 /* End PBXBuildFile section */
 
@@ -37,10 +37,10 @@
 		3CBEE768E8A54E46B05DEBCC /* InfoPlist.strings */ = {isa = PBXFileReference; explicitFileType = undefined; fileEncoding = 4; includeInIndex = 0; lastKnownFileType = text.plist.strings; name = InfoPlist.strings; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
 		8075064226EDA2B65830F2DF /* Pods-myapp.debug.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-myapp.debug.xcconfig"; path = "Target Support Files/Pods-myapp/Pods-myapp.debug.xcconfig"; sourceTree = "<group>"; };
 		85BB8A5D46E04AC4B8AB14F1 /* InfoPlist.strings */ = {isa = PBXFileReference; explicitFileType = undefined; fileEncoding = 4; includeInIndex = 0; lastKnownFileType = text.plist.strings; name = InfoPlist.strings; path = ko.lproj/InfoPlist.strings; sourceTree = "<group>"; };
-		A8E7BD24AAC148068B9442E5 /* InfoPlist.strings */ = {isa = PBXFileReference; explicitFileType = undefined; fileEncoding = 4; includeInIndex = 0; lastKnownFileType = text.plist.strings; name = InfoPlist.strings; path = fr.lproj/InfoPlist.strings; sourceTree = "<group>"; };
 		A1B2C3D60123456789ABCDEF /* WaveDepthCameraZoom.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = WaveDepthCameraZoom.swift; path = myapp/WaveDepthCameraZoom.swift; sourceTree = "<group>"; };
 		A1B2C3D70123456789ABCDEF /* WaveDepthCameraZoomBridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = WaveDepthCameraZoomBridge.m; path = myapp/WaveDepthCameraZoomBridge.m; sourceTree = "<group>"; };
 		A1B2C3D90123456789ABCDEF /* WaveDepthCaptureView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = WaveDepthCaptureView.swift; path = myapp/WaveDepthCaptureView.swift; sourceTree = "<group>"; };
+		A8E7BD24AAC148068B9442E5 /* InfoPlist.strings */ = {isa = PBXFileReference; explicitFileType = undefined; fileEncoding = 4; includeInIndex = 0; lastKnownFileType = text.plist.strings; name = InfoPlist.strings; path = fr.lproj/InfoPlist.strings; sourceTree = "<group>"; };
 		AA286B85B6C04FC6940260E9 /* SplashScreen.storyboard */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = file.storyboard; name = SplashScreen.storyboard; path = myapp/SplashScreen.storyboard; sourceTree = "<group>"; };
 		B136042BFBA64220AF495706 /* InfoPlist.strings */ = {isa = PBXFileReference; explicitFileType = undefined; fileEncoding = 4; includeInIndex = 0; lastKnownFileType = text.plist.strings; name = InfoPlist.strings; path = ja.lproj/InfoPlist.strings; sourceTree = "<group>"; };
 		BB2F792C24A3F905000567C9 /* Expo.plist */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.xml; path = Expo.plist; sourceTree = "<group>"; };
@@ -435,7 +435,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_ENTITLEMENTS = myapp/myapp.entitlements;
-				CURRENT_PROJECT_VERSION = 11;
+				CURRENT_PROJECT_VERSION = 13;
 				DEVELOPMENT_TEAM = 977C5UN6N4;
 				ENABLE_BITCODE = NO;
 				GCC_PREPROCESSOR_DEFINITIONS = (
@@ -473,7 +473,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_ENTITLEMENTS = myapp/myapp.entitlements;
-				CURRENT_PROJECT_VERSION = 11;
+				CURRENT_PROJECT_VERSION = 13;
 				DEVELOPMENT_TEAM = 977C5UN6N4;
 				INFOPLIST_FILE = myapp/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = WaveDepth;
