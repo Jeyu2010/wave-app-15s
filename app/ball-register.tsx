@@ -34,6 +34,7 @@ import {
   resizeBallCircle,
 } from "../lib/ballRegistration";
 import type { BallCircleSelection } from "../lib/ballRegistration";
+import { BallSizeDrag } from "../components/ball-size-drag";
 
 type RegisteredBall = {
   id: number;
@@ -248,6 +249,27 @@ export default function BallRegisterScreen() {
         { ...current, x: imgX, y: imgY },
         imgDims.width,
         imgDims.height
+      )
+    );
+  }
+
+  const sizeDragStartRef = useRef<BallCircleSelection | null>(null);
+
+  function beginSizeDrag() {
+    sizeDragStartRef.current = circleSelectionRef.current;
+  }
+
+  function applySizeDrag(displayRadiusDelta: number) {
+    const start = sizeDragStartRef.current;
+    const dimensions = imgDimsRef.current;
+    if (!start || !dimensions) return;
+    setCircleSelection(
+      resizeBallCircle(
+        start,
+        displayRadiusDelta,
+        photoScaleRef.current,
+        dimensions.width,
+        dimensions.height
       )
     );
   }
@@ -597,9 +619,16 @@ export default function BallRegisterScreen() {
               >
                 <Text style={styles.sizeBtnText}>−</Text>
               </Pressable>
-              <Text style={styles.sizeLabel}>
-                {t("ballRegister.circle_size")}
-              </Text>
+              <View style={styles.sizeReadout}>
+                <Text style={styles.sizeLabel}>
+                  {t("ballRegister.circle_size")}
+                </Text>
+                <Text style={styles.sizeValue}>
+                  {t("ballRegister.circle_size_value", {
+                    pixels: Math.round(selectedRadius * 2),
+                  })}
+                </Text>
+              </View>
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={t("ballRegister.circle_larger")}
@@ -609,6 +638,12 @@ export default function BallRegisterScreen() {
               >
                 <Text style={styles.sizeBtnText}>+</Text>
               </Pressable>
+              <BallSizeDrag
+                disabled={detecting}
+                accessibilityLabel={t("ballRegister.circle_drag_size")}
+                onStart={beginSizeDrag}
+                onDrag={applySizeDrag}
+              />
             </View>
 
             <Pressable
@@ -932,8 +967,18 @@ const styles = StyleSheet.create({
     lineHeight: 27,
     fontWeight: "600",
   },
-  sizeLabel: {
+  sizeReadout: {
     minWidth: 92,
+    alignItems: "center",
+  },
+  sizeValue: {
+    color: "#c8d6e5",
+    fontSize: 13,
+    fontWeight: "700",
+    fontVariant: ["tabular-nums"],
+    marginTop: 2,
+  },
+  sizeLabel: {
     color: "#9eb1c8",
     fontSize: 13,
     fontWeight: "600",

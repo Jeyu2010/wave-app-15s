@@ -135,7 +135,9 @@
     "color_cyan": "シアン",
     "color_blue": "青色",
     "color_purple": "紫色",
-    "color_pink": "ピンク"
+    "color_pink": "ピンク",
+    "circle_drag_size": "上下にドラッグして円の大きさを変更",
+    "circle_size_value": "{{pixels}} px"
   },
   "processing": {
     "nav_title": "処理中",
@@ -315,7 +317,18 @@
     "section_scale_value": "{{value}} mm/px",
     "section_tilt": "端末の傾き",
     "section_tilt_value": "ロール {{roll}}° · ピッチ {{pitch}}°",
-    "section_water_periods": "水面セルの周期"
+    "section_water_periods": "水面セルの周期",
+    "diag_frames_analysed": "{{count}} 解析",
+    "diag_frames_gap": "{{count}} は待機区間（未解析）",
+    "section_diagnostics": "診断",
+    "section_diag_analysed": "解析したフレーム",
+    "section_diag_detected": "ボール検出",
+    "section_diag_detected_value": "{{count}}（{{percent}}%）",
+    "section_diag_used": "フィルタ後に使用",
+    "section_diag_confidence": "平均信頼度",
+    "section_diag_coverage": "時間カバー率",
+    "section_diag_water_cells": "測定した水面セル",
+    "section_diag_dropped": "除外した周期"
   },
   "onboarding": {
     "title": "WaveDepthの使い方",

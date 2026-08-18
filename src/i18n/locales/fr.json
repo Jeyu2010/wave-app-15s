@@ -135,7 +135,9 @@
     "color_cyan": "cyan",
     "color_blue": "bleue",
     "color_purple": "violette",
-    "color_pink": "rose"
+    "color_pink": "rose",
+    "circle_drag_size": "Faites glisser vers le haut ou le bas pour redimensionner",
+    "circle_size_value": "{{pixels}} px"
   },
   "processing": {
     "nav_title": "Traitement",
@@ -315,7 +317,18 @@
     "section_scale_value": "{{value}} mm/px",
     "section_tilt": "Inclinaison du téléphone",
     "section_tilt_value": "roulis {{roll}}° · tangage {{pitch}}°",
-    "section_water_periods": "Périodes des cellules"
+    "section_water_periods": "Périodes des cellules",
+    "diag_frames_analysed": "{{count}} analysées",
+    "diag_frames_gap": "{{count}} dans les pauses (non analysées)",
+    "section_diagnostics": "Diagnostic",
+    "section_diag_analysed": "Images analysées",
+    "section_diag_detected": "Balle détectée",
+    "section_diag_detected_value": "{{count}} ({{percent}} %)",
+    "section_diag_used": "Utilisées après filtrage",
+    "section_diag_confidence": "Confiance moyenne",
+    "section_diag_coverage": "Couverture temporelle",
+    "section_diag_water_cells": "Cellules d'eau mesurées",
+    "section_diag_dropped": "Périodes écartées"
   },
   "onboarding": {
     "title": "Comment utiliser WaveDepth",

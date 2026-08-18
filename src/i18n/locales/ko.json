@@ -135,7 +135,9 @@
     "color_cyan": "청록",
     "color_blue": "파란",
     "color_purple": "보라",
-    "color_pink": "분홍"
+    "color_pink": "분홍",
+    "circle_drag_size": "위아래로 끌어 원 크기 조절",
+    "circle_size_value": "{{pixels}} px"
   },
   "processing": {
     "nav_title": "처리 중",
@@ -315,7 +317,18 @@
     "section_scale_value": "{{value}} mm/px",
     "section_tilt": "기기 기울기",
     "section_tilt_value": "롤 {{roll}}° · 피치 {{pitch}}°",
-    "section_water_periods": "수면 셀 주기"
+    "section_water_periods": "수면 셀 주기",
+    "diag_frames_analysed": "{{count}}개 분석",
+    "diag_frames_gap": "{{count}}개는 대기 구간(미분석)",
+    "section_diagnostics": "진단",
+    "section_diag_analysed": "분석한 프레임",
+    "section_diag_detected": "공 검출",
+    "section_diag_detected_value": "{{count}}개 ({{percent}}%)",
+    "section_diag_used": "필터 후 사용",
+    "section_diag_confidence": "평균 신뢰도",
+    "section_diag_coverage": "시간 커버리지",
+    "section_diag_water_cells": "측정된 수면 셀",
+    "section_diag_dropped": "제외된 주기"
   },
   "onboarding": {
     "title": "WaveDepth 사용법",

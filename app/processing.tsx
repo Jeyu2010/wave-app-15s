@@ -75,6 +75,7 @@ import {
   WATER_STRIP_MIN_DURATION_SEC,
   analysisFrameLimitForRecording,
   completeSegmentCount,
+  measurementScheduleAt,
   measurementTimeBounds,
   samplesForDuration,
 } from "../constants/measurement";
@@ -674,8 +675,17 @@ export default function ProcessingScreen() {
               k < CONCURRENCY && base + k < effectiveMaxFrames;
               k++
             ) {
-              indices.push(base + k);
+              // This path chooses its own frame times, so anchor/gap frames can
+              // simply not be requested. Analysis windows open exactly on their
+              // anchor (5, 35, 65...), so no anchor frame is ever skipped.
+              const index = base + k;
+              const frameTimeSec = (index * FRAME_INTERVAL_MS) / 1000;
+              if (measurementScheduleAt(frameTimeSec).kind !== "measurement") {
+                continue;
+              }
+              indices.push(index);
             }
+            if (indices.length === 0) continue;
             const batchStartedAt = Date.now();
             const results = await Promise.all(
               indices.map(async (idx) => {
@@ -768,6 +778,12 @@ export default function ProcessingScreen() {
       let visionRecoveryAttemptCount = 0;
       let visionRecoveryCount = 0;
       let frameAnalysisInterruptedAt: number | undefined;
+      // Frames actually put through detection, and the anchor/gap frames that
+      // were extracted but deliberately never analysed. Keeping these apart is
+      // what stops a skipped gap frame from reading as a detection failure.
+      let analysedFrameCount = 0;
+      let gapFrameCount = 0;
+      const analysedBySection: number[] = [];
 
       const queueFrameDeletion = async (uri: string) => {
         const startedAt = Date.now();
@@ -1008,6 +1024,7 @@ export default function ProcessingScreen() {
             // never analysed, so the ball being carried never enters a track.
             const frameSection = sectionAtTime(timeSec);
             if (!frameSection) {
+              gapFrameCount++;
               await queueFrameDeletion(uri);
               f++;
               trackedCount = f;
@@ -1085,6 +1102,9 @@ export default function ProcessingScreen() {
 
               if (detectionPayload) {
                 consecutiveFrameErrors = 0;
+                analysedFrameCount++;
+                analysedBySection[frameSection.sectionIndex] =
+                  (analysedBySection[frameSection.sectionIndex] ?? 0) + 1;
                 analyzedFrameTimingCount++;
                 frameAnalysisTotalMs += detectionPayload.timing.totalMs;
                 frameAnalysisMaxMs = Math.max(
@@ -1273,12 +1293,16 @@ export default function ProcessingScreen() {
         frameTimestampSource,
         segmentDurationSec: SEGMENT_SEC,
         extractedFrames: extracted.length,
+        // Gap frames are extracted but never analysed by design, so detection
+        // is measured against the frames that were actually looked at.
+        analysedFrames: analysedFrameCount,
+        gapFrames: gapFrameCount,
         detectedFrames,
         usedFrames: tracking.frames.length,
-        missingFrames: Math.max(0, extracted.length - detectedFrames),
+        missingFrames: Math.max(0, analysedFrameCount - detectedFrames),
         trackingCoverage:
-          extracted.length > 0
-            ? Math.round((detectedFrames / extracted.length) * 1000) / 1000
+          analysedFrameCount > 0
+            ? Math.round((detectedFrames / analysedFrameCount) * 1000) / 1000
             : 0,
         averageTrackingConfidence:
           Math.round(averageTrackingConfidence * 1000) / 1000,
@@ -2431,6 +2455,47 @@ export default function ProcessingScreen() {
           periods: fits.map((fit) => Math.round(fit.period * 100) / 100),
         })),
         rangeModel: "sphere-angular-size-fixed-pxd2",
+        // Per-section evidence, so a section's depth can be read against the
+        // tracking that produced it rather than against a whole-run average.
+        sectionDiagnostics: segments.map((segment) => {
+          const bounds = measurementTimeBounds(segment.measurementIndex);
+          const sectionDetections = tracking.frames.filter(
+            (frame) =>
+              frame.timeSec >= bounds.startSec && frame.timeSec < bounds.endSec
+          );
+          const analysed = analysedBySection[segment.measurementIndex] ?? 0;
+          const consensus = consensusBySection[segment.measurementIndex];
+          return {
+            section: segment.measurementIndex + 1,
+            analysed,
+            detected: sectionDetections.length,
+            detectionRate:
+              analysed > 0
+                ? Math.round((sectionDetections.length / analysed) * 1000) / 1000
+                : 0,
+            used: segment.acceptedFrames,
+            meanConfidence:
+              sectionDetections.length > 0
+                ? Math.round(
+                    (sectionDetections.reduce(
+                      (sum, frame) => sum + frame.confidence,
+                      0
+                    ) /
+                      sectionDetections.length) *
+                      1000
+                  ) / 1000
+                : 0,
+            coverage: Math.round(segment.temporalCoverage * 1000) / 1000,
+            waterCells: (
+              waterFitsBySection[segment.measurementIndex] ?? []
+            ).length,
+            droppedPeriods: (consensus?.rejected ?? []).map((estimate) => ({
+              source: estimate.source,
+              period: Math.round(estimate.period * 100) / 100,
+              reason: estimate.reason,
+            })),
+          };
+        }),
         sectionScales: segments.map((segment) => ({
           section: segment.measurementIndex + 1,
           rangeM: Math.round(segment.rangeM * 100) / 100,

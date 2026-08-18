@@ -51,6 +51,8 @@ type MeasurementDebug = {
   segmentDurationSec?: number;
   segmentCount?: number;
   extractedFrames?: number;
+  analysedFrames?: number;
+  gapFrames?: number;
   detectedFrames?: number;
   usedFrames?: number;
   missingFrames?: number;
@@ -133,6 +135,21 @@ type MeasurementDebug = {
   referenceAmplitude?: number;
   referenceCleanDurationSec?: number;
   referenceTemporalCoverage?: number;
+  sectionDiagnostics?: {
+    section: number;
+    analysed: number;
+    detected: number;
+    detectionRate: number;
+    used: number;
+    meanConfidence: number;
+    coverage: number;
+    waterCells: number;
+    droppedPeriods: {
+      source: string;
+      period: number;
+      reason: "harmonic" | "incompatible";
+    }[];
+  }[];
   sectionScales?: {
     section: number;
     rangeM: number;
@@ -188,6 +205,29 @@ function DiagnosticRow({ label, value }: { label: string; value?: string }) {
   );
 }
 
+function SectionDiagnostics({
+  title,
+  children,
+}: {
+  title: string;
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <View style={styles.sectionDiagWrap}>
+      <Pressable
+        accessibilityRole="button"
+        onPress={() => setOpen((value) => !value)}
+        style={styles.sectionDiagToggle}
+      >
+        <Text style={styles.sectionDiagChevron}>{open ? "\u25be" : "\u25b8"}</Text>
+        <Text style={styles.sectionDiagTitle}>{title}</Text>
+      </Pressable>
+      {open && <View>{children}</View>}
+    </View>
+  );
+}
+
 function SectionRow({ label, value }: { label: string; value?: string }) {
   return (
     <View style={styles.sectionRow}>
@@ -232,6 +272,14 @@ function MeasurementDiagnostics({
       ? t("results.diag_frames_extracted", {
           count: fmtInt(debug.extractedFrames),
         })
+      : undefined,
+    isFiniteNumber(debug.analysedFrames)
+      ? t("results.diag_frames_analysed", {
+          count: fmtInt(debug.analysedFrames),
+        })
+      : undefined,
+    isFiniteNumber(debug.gapFrames)
+      ? t("results.diag_frames_gap", { count: fmtInt(debug.gapFrames) })
       : undefined,
     isFiniteNumber(debug.detectedFrames)
       ? t("results.diag_frames_detected", {
@@ -1080,12 +1128,16 @@ export default function ResultsScreen() {
       const water = debug?.waterCellsBySection?.find(
         (item) => item.section === section
       );
+      const sectionDiag = debug?.sectionDiagnostics?.find(
+        (item) => item.section === section
+      );
       const anchorSec = debug?.circling2AnchorsSec?.[section - 1];
       return {
         ...row,
         section,
         anchorSec,
         scale,
+        sectionDiag,
         waterPeriods: water?.periods ?? [],
         amplitudeRatio:
           As !== undefined && As > 0 ? row.amplitude / As : undefined,
@@ -1274,6 +1326,56 @@ export default function ResultsScreen() {
                 : undefined
             }
           />
+
+          {row.sectionDiag && (
+            <SectionDiagnostics title={t("results.section_diagnostics")}>
+              <SectionRow
+                label={t("results.section_diag_analysed")}
+                value={fmtInt(row.sectionDiag.analysed)}
+              />
+              <SectionRow
+                label={t("results.section_diag_detected")}
+                value={t("results.section_diag_detected_value", {
+                  count: fmtInt(row.sectionDiag.detected),
+                  percent: fmtNum(row.sectionDiag.detectionRate * 100, 0),
+                })}
+              />
+              <SectionRow
+                label={t("results.section_diag_used")}
+                value={fmtInt(row.sectionDiag.used)}
+              />
+              <SectionRow
+                label={t("results.section_diag_confidence")}
+                value={fmtNum(row.sectionDiag.meanConfidence, 2)}
+              />
+              <SectionRow
+                label={t("results.section_diag_coverage")}
+                value={`${fmtNum(row.sectionDiag.coverage * 100, 0)}%`}
+              />
+              <SectionRow
+                label={t("results.section_diag_water_cells")}
+                value={fmtInt(row.sectionDiag.waterCells)}
+              />
+              <SectionRow
+                label={t("results.section_diag_dropped")}
+                value={
+                  row.sectionDiag.droppedPeriods.length > 0
+                    ? row.sectionDiag.droppedPeriods
+                        .map(
+                          (estimate) =>
+                            `${estimate.source} ${fmtNum(
+                              estimate.period,
+                              2
+                            )} s (${t(
+                              `results.diag_consensus_reason_${estimate.reason}`
+                            )})`
+                        )
+                        .join(", ")
+                    : undefined
+                }
+              />
+            </SectionDiagnostics>
+          )}
         </View>
       ))}
 
@@ -1551,6 +1653,27 @@ const styles = StyleSheet.create({
     fontSize: 30,
     fontWeight: "800",
     fontVariant: ["tabular-nums"],
+  },
+  sectionDiagWrap: {
+    marginTop: 10,
+    paddingTop: 8,
+    borderTopWidth: 1,
+    borderTopColor: "#1e2d42",
+  },
+  sectionDiagToggle: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingVertical: 2,
+  },
+  sectionDiagChevron: {
+    color: "#4fc3f7",
+    fontSize: 12,
+  },
+  sectionDiagTitle: {
+    color: "#8ca0bd",
+    fontSize: 12,
+    fontWeight: "700",
   },
   sectionRow: {
     flexDirection: "row",
