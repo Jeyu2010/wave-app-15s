@@ -11,7 +11,7 @@
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.jeyusong2.myapp",
-      "buildNumber": "15",
+      "buildNumber": "16",
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false,
         "NSCameraUsageDescription": "WaveDepth uses the camera to record video of ocean waves and to photograph the colored floating balls used as size references. For example, it tracks a ball's up-and-down motion across the recorded frames to measure wave height and period and calculate water depth. All image analysis runs on your device.",
