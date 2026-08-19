@@ -15,8 +15,8 @@ type BallSizeDragProps = {
 };
 
 /**
- * Vertical drag control for the ball circle: pull up to grow, push down to
- * shrink. Sits beside the −/+ buttons, which stay for fine single-pixel steps.
+ * Horizontal drag control for the ball circle: drag right to grow, left to
+ * shrink. Sits under the −/+ buttons, which stay for fine single-pixel steps.
  *
  * Deltas are cumulative from the gesture start rather than incremental, which
  * matches the corner handle on the circle itself and keeps the arithmetic in
@@ -45,8 +45,8 @@ export function BallSizeDrag({
         },
         onPanResponderMove: (_event, gesture) => {
           if (disabledRef.current) return;
-          // Screen y grows downward, so dragging up must grow the circle.
-          onDrag(-gesture.dy);
+          // Screen x grows rightward, matching "drag right to grow".
+          onDrag(gesture.dx);
         },
         onPanResponderRelease: () => setDragging(false),
         onPanResponderTerminate: () => setDragging(false),
@@ -61,28 +61,29 @@ export function BallSizeDrag({
       style={[styles.track, disabled && styles.disabled]}
       {...panResponder.panHandlers}
     >
-      <Text style={styles.hint}>+</Text>
+      <Text style={styles.hint}>−</Text>
       <View style={[styles.knob, dragging && styles.knobActive]}>
         <View style={styles.grip} />
         <View style={styles.grip} />
         <View style={styles.grip} />
       </View>
-      <Text style={styles.hint}>−</Text>
+      <Text style={styles.hint}>+</Text>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   track: {
-    width: 52,
-    height: 132,
+    alignSelf: "stretch",
+    height: 52,
     borderRadius: 26,
     borderWidth: 1,
     borderColor: "#4fc3f7",
     backgroundColor: "#111e2e",
+    flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingVertical: 8,
+    paddingHorizontal: 14,
   },
   disabled: { opacity: 0.45 },
   hint: {
@@ -96,14 +97,15 @@ const styles = StyleSheet.create({
     height: 40,
     borderRadius: 20,
     backgroundColor: "#4fc3f7",
+    flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
     gap: 3,
   },
   knobActive: { backgroundColor: "#8ed8ff" },
   grip: {
-    width: 16,
-    height: 2,
+    width: 2,
+    height: 16,
     borderRadius: 1,
     backgroundColor: "#0a0e17",
   },

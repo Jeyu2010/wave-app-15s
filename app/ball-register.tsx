@@ -638,6 +638,9 @@ export default function BallRegisterScreen() {
               >
                 <Text style={styles.sizeBtnText}>+</Text>
               </Pressable>
+            </View>
+
+            <View style={styles.sizeDragRow}>
               <BallSizeDrag
                 disabled={detecting}
                 accessibilityLabel={t("ballRegister.circle_drag_size")}
@@ -966,6 +969,10 @@ const styles = StyleSheet.create({
     fontSize: 25,
     lineHeight: 27,
     fontWeight: "600",
+  },
+  sizeDragRow: {
+    marginTop: 10,
+    marginHorizontal: 16,
   },
   sizeReadout: {
     minWidth: 92,

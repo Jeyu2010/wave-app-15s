@@ -136,7 +136,7 @@
     "color_blue": "蓝色",
     "color_purple": "紫色",
     "color_pink": "粉色",
-    "circle_drag_size": "上下拖动以调整圆圈大小",
+    "circle_drag_size": "左右拖动以调整圆圈大小",
     "circle_size_value": "{{pixels}} px"
   },
   "processing": {

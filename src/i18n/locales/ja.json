@@ -136,7 +136,7 @@
     "color_blue": "青色",
     "color_purple": "紫色",
     "color_pink": "ピンク",
-    "circle_drag_size": "上下にドラッグして円の大きさを変更",
+    "circle_drag_size": "左右にドラッグして円の大きさを変更",
     "circle_size_value": "{{pixels}} px"
   },
   "processing": {

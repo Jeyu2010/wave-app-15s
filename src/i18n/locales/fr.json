@@ -136,7 +136,7 @@
     "color_blue": "bleue",
     "color_purple": "violette",
     "color_pink": "rose",
-    "circle_drag_size": "Faites glisser vers le haut ou le bas pour redimensionner",
+    "circle_drag_size": "Faites glisser vers la gauche ou la droite pour redimensionner",
     "circle_size_value": "{{pixels}} px"
   },
   "processing": {

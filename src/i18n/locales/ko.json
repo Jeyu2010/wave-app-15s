@@ -136,7 +136,7 @@
     "color_blue": "파란",
     "color_purple": "보라",
     "color_pink": "분홍",
-    "circle_drag_size": "위아래로 끌어 원 크기 조절",
+    "circle_drag_size": "좌우로 끌어 원 크기 조절",
     "circle_size_value": "{{pixels}} px"
   },
   "processing": {
