@@ -4,7 +4,6 @@ import {
 } from "../../constants/measurement";
 import { reconstructBallWorldPosition } from "../ballGeometry";
 import {
-  bandPassSamples,
   estimateDominantPeriods,
   Sample,
 } from "../signalAnalysis";
@@ -44,13 +43,7 @@ function detectorTelemetry(
 }
 
 function detectedPeriod(samples: Sample[]): number {
-  const filtered = bandPassSamples(samples, FPS, {
-    fastSigmaSec: 0.45,
-    fastRadiusSec: 1.35,
-    slowSigmaSec: 2,
-    slowRadiusSec: 6,
-  });
-  const component = estimateDominantPeriods(filtered, FPS, {
+  const component = estimateDominantPeriods(samples, FPS, {
     minPeriodSec: 3,
     maxPeriodSec: 10,
     coarseStepSec: 0.1,

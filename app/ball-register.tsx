@@ -94,10 +94,7 @@ export default function BallRegisterScreen() {
   const circleSelectionRef = useRef<BallCircleSelection | null>(null);
   const imgDimsRef = useRef(imgDims);
   const photoScaleRef = useRef(photoScale);
-  const gestureStartRef = useRef<{
-    selection: BallCircleSelection;
-    mode: "move" | "resize";
-  } | null>(null);
+  const gestureStartRef = useRef<BallCircleSelection | null>(null);
 
   useEffect(() => {
     circleSelectionRef.current = circleSelection;
@@ -113,48 +110,22 @@ export default function BallRegisterScreen() {
         onPanResponderGrant: (event) => {
           const selection = circleSelectionRef.current;
           if (!selection) return;
-          const displayedDiameter = selection.radius * photoScaleRef.current * 2;
-          const { locationX, locationY } = event.nativeEvent;
-          // Keep most of even a very small circle available for moving. A
-          // fixed 48-point corner zone would otherwise turn the whole circle
-          // into a resize target once its displayed diameter fell below 48.
-          const resizeZoneStart = Math.max(
-            displayedDiameter * 0.62,
-            displayedDiameter - 48
-          );
-          const isResizeHandle =
-            locationX >= resizeZoneStart && locationY >= resizeZoneStart;
-          gestureStartRef.current = {
-            selection,
-            mode: isResizeHandle ? "resize" : "move",
-          };
+          gestureStartRef.current = selection;
         },
         onPanResponderMove: (_event, gesture) => {
           const start = gestureStartRef.current;
           const dimensions = imgDimsRef.current;
           if (!start || !dimensions) return;
-          if (start.mode === "resize") {
-            setCircleSelection(
-              resizeBallCircle(
-                start.selection,
-                (gesture.dx + gesture.dy) / 2,
-                photoScaleRef.current,
-                dimensions.width,
-                dimensions.height
-              )
-            );
-          } else {
-            setCircleSelection(
-              moveBallCircle(
-                start.selection,
-                gesture.dx,
-                gesture.dy,
-                photoScaleRef.current,
-                dimensions.width,
-                dimensions.height
-              )
-            );
-          }
+          setCircleSelection(
+            moveBallCircle(
+              start,
+              gesture.dx,
+              gesture.dy,
+              photoScaleRef.current,
+              dimensions.width,
+              dimensions.height
+            )
+          );
         },
         onPanResponderRelease: () => {
           gestureStartRef.current = null;
@@ -528,13 +499,7 @@ export default function BallRegisterScreen() {
                       },
                     ]}
                     {...circlePanResponder.panHandlers}
-                  >
-                    <View pointerEvents="none" style={styles.circleCrossH} />
-                    <View pointerEvents="none" style={styles.circleCrossV} />
-                    <View pointerEvents="none" style={styles.resizeHandle}>
-                      <View style={styles.resizeHandleDot} />
-                    </View>
-                  </View>
+                  />
                 )}
                 {detecting && (
                   <View style={styles.detectOverlay}>
@@ -862,37 +827,6 @@ const styles = StyleSheet.create({
     backgroundColor: "rgba(79, 195, 247, 0.12)",
     alignItems: "center",
     justifyContent: "center",
-  },
-  circleCrossH: {
-    position: "absolute",
-    width: 24,
-    height: 2,
-    borderRadius: 1,
-    backgroundColor: "rgba(255,255,255,0.9)",
-  },
-  circleCrossV: {
-    position: "absolute",
-    width: 2,
-    height: 24,
-    borderRadius: 1,
-    backgroundColor: "rgba(255,255,255,0.9)",
-  },
-  resizeHandle: {
-    position: "absolute",
-    width: 40,
-    height: 40,
-    right: -9,
-    bottom: -9,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  resizeHandleDot: {
-    width: 18,
-    height: 18,
-    borderRadius: 9,
-    borderWidth: 3,
-    borderColor: "#fff",
-    backgroundColor: "#4fc3f7",
   },
   moveControls: {
     marginTop: 10,

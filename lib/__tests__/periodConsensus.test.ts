@@ -160,3 +160,65 @@ describe("degenerate inputs", () => {
     expect(loose.spread).toBeGreaterThan(tight.spread);
   });
 });
+
+describe("out-of-band periods", () => {
+  const BAND = { minPeriod: 3, maxPeriod: 10 };
+
+  test("a fast estimate is reported but never calculated with", () => {
+    const consensus = combinePeriodEstimates(
+      [
+        cell("r0c0", 5.0, 0.5),
+        cell("r0c1", 5.1, 0.5),
+        cell("r1c0", 4.9, 0.5),
+        cell("r1c1", 5.05, 0.5),
+        cell("ball", 1.8, 0.9),
+      ],
+      BAND
+    )!;
+    expect(consensus.period).toBeCloseTo(5.01, 1);
+    const dropped = consensus.rejected.find((item) => item.source === "ball")!;
+    expect(dropped.reason).toBe("out-of-band");
+    expect(dropped.period).toBe(1.8);
+  });
+
+  test("a loud out-of-band estimate cannot seed the consensus", () => {
+    // Band rejection happens before seeding, so strength cannot rescue it.
+    const consensus = combinePeriodEstimates(
+      [
+        cell("r0c0", 6.0, 0.1),
+        cell("ball", 1.6, 9.0),
+      ],
+      BAND
+    )!;
+    expect(consensus.period).toBeCloseTo(6.0, 9);
+    expect(consensus.accepted).toHaveLength(1);
+    expect(consensus.rejected[0].reason).toBe("out-of-band");
+  });
+
+  test("rejects the long end of the band too", () => {
+    const consensus = combinePeriodEstimates(
+      [cell("r0c0", 5, 0.5), cell("r0c1", 13, 0.5)],
+      BAND
+    )!;
+    expect(consensus.period).toBeCloseTo(5, 9);
+    expect(consensus.rejected[0].reason).toBe("out-of-band");
+  });
+
+  test("returns nothing when every estimate is out of band", () => {
+    expect(
+      combinePeriodEstimates(
+        [cell("ball", 1.7, 0.8), cell("r0c0", 1.75, 0.6)],
+        BAND
+      )
+    ).toBeNull();
+  });
+
+  test("without a band nothing is excluded", () => {
+    const consensus = combinePeriodEstimates([
+      cell("ball", 1.8, 0.5),
+      cell("r0c0", 1.85, 0.5),
+    ])!;
+    expect(consensus.period).toBeCloseTo(1.825, 3);
+    expect(consensus.rejected).toHaveLength(0);
+  });
+});

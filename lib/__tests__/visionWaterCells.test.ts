@@ -10,6 +10,11 @@ type ImageDataLike = {
 type WaterSample = {
   regionId: string;
   brightness: number;
+  saturation: number;
+  hueShift: number;
+  rn: number;
+  gn: number;
+  bn: number;
   contrast: number;
   usableFraction: number;
   baselineLuminance: number;
@@ -326,5 +331,90 @@ describe("water cell measurement", () => {
     expect(second.left).not.toBe(first.left);
     expect(second.left + second.size / 2).toBeCloseTo(300, 0);
     expect(second.top + second.size / 2).toBeCloseTo(200, 0);
+  });
+});
+
+describe("water appearance channels", () => {
+  test("every cell reports all six channels each frame", () => {
+    for (const sample of seeded().measure(
+      waterFrame(),
+      1,
+      ANCHOR_X,
+      ANCHOR_Y,
+      BALL_D
+    )) {
+      for (const channel of [
+        "brightness",
+        "saturation",
+        "hueShift",
+        "rn",
+        "gn",
+        "bn",
+      ] as const) {
+        expect(Number.isFinite(sample[channel])).toBe(true);
+      }
+    }
+  });
+
+  test("normalized rgb sums to one, so it tracks colour not brightness", () => {
+    for (const sample of seeded().measure(
+      waterFrame(),
+      1,
+      ANCHOR_X,
+      ANCHOR_Y,
+      BALL_D
+    )) {
+      expect(sample.rn + sample.gn + sample.bn).toBeCloseTo(1, 6);
+    }
+  });
+
+  test("a brightness change alone leaves the colour channels alone", () => {
+    const api = seeded();
+    const flat = api.measure(waterFrame(), 1, ANCHOR_X, ANCHOR_Y, BALL_D);
+    const brighter = api.measure(
+      waterFrame({ brightnessDelta: 25 }),
+      1,
+      ANCHOR_X,
+      ANCHOR_Y,
+      BALL_D
+    );
+    for (let idx = 0; idx < brighter.length; idx++) {
+      expect(brighter[idx].brightness).toBeGreaterThan(0.1);
+      // Adding the same amount to r, g and b barely moves chromaticity.
+      expect(brighter[idx].rn).toBeCloseTo(flat[idx].rn, 1);
+      expect(Math.abs(brighter[idx].hueShift)).toBeLessThan(20);
+    }
+  });
+
+  test("hue is reported as a signed shift, never jumping at the wrap", () => {
+    const api = seeded();
+    api.measure(waterFrame({ color: [40, 90, 150] }), 1, ANCHOR_X, ANCHOR_Y, BALL_D);
+    for (const sample of api.measure(
+      waterFrame({ color: [150, 60, 40] }),
+      1,
+      ANCHOR_X,
+      ANCHOR_Y,
+      BALL_D
+    )) {
+      expect(sample.hueShift).toBeGreaterThan(-180);
+      expect(sample.hueShift).toBeLessThanOrEqual(180);
+    }
+  });
+
+  test("a colour swing shows up in saturation and hue, not just brightness", () => {
+    const api = seeded();
+    api.measure(waterFrame({ color: [70, 90, 80] }), 1, ANCHOR_X, ANCHOR_Y, BALL_D);
+    const swung = api.measure(
+      waterFrame({ color: [40, 120, 70] }),
+      1,
+      ANCHOR_X,
+      ANCHOR_Y,
+      BALL_D
+    );
+    expect(swung.length).toBeGreaterThan(0);
+    expect(
+      swung.some((sample) => Math.abs(sample.hueShift) > 2)
+    ).toBe(true);
+    expect(swung.some((sample) => sample.saturation > 0)).toBe(true);
   });
 });

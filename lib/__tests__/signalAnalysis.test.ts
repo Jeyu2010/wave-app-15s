@@ -1,11 +1,10 @@
+import { dropRapidOutliers } from "../sampleOutliers";
 import {
-  bandPassSamples,
   assessTemporalCoverage,
   estimateDiagnosticPeriodCandidates,
   estimateDominantPeriods,
   fitSine,
   fitSineAtFrequency,
-  lowPassSamples,
   medianSmoothSamplesByTime,
 } from "../signalAnalysis";
 
@@ -186,39 +185,6 @@ describe("multi-period wave analysis", () => {
   });
 });
 
-describe("lowPassSamples", () => {
-  test("suppresses fast ripple bounce while preserving the main wave", () => {
-    const fps = 10;
-    const samples = makeSamples(400, fps, (t) =>
-      30 * Math.sin((2 * Math.PI * t) / 8 + 0.2) +
-      10 * Math.sin((2 * Math.PI * t) / 2 - 0.4)
-    );
-
-    const filtered = lowPassSamples(samples, fps, {
-      sigmaSec: 0.8,
-      radiusSec: 2.4,
-    });
-
-    const rawRipple = fitSineAtFrequency(samples, fps, 1 / 2);
-    const filteredRipple = fitSineAtFrequency(filtered, fps, 1 / 2);
-    const filteredMain = fitSineAtFrequency(filtered, fps, 1 / 8);
-
-    expect(rawRipple.amplitude).toBeGreaterThan(8);
-    expect(filteredRipple.amplitude).toBeLessThan(2);
-    expect(filteredMain.amplitude).toBeGreaterThan(22);
-    expect(filteredMain.amplitude).toBeLessThan(28);
-  });
-
-  test("preserves frame indices", () => {
-    const samples = [
-      { frameIndex: 10, y: 1 },
-      { frameIndex: 12, y: 2 },
-      { frameIndex: 15, y: 3 },
-    ];
-    const filtered = lowPassSamples(samples, 10);
-    expect(filtered.map((s) => s.frameIndex)).toEqual([10, 12, 15]);
-  });
-});
 
 describe("timestamp gap handling", () => {
   test("median smoothing never bridges a detection gap", () => {
@@ -230,23 +196,6 @@ describe("timestamp gap handling", () => {
     ];
     const smoothed = medianSmoothSamplesByTime(samples, 20, 3, 0.75);
     expect(smoothed.map((sample) => sample.y)).toEqual([1, 1, 100, 100]);
-  });
-
-  test("Gaussian filtering does not blend samples across a long gap", () => {
-    const samples = [
-      { frameIndex: 0, timeSec: 0, y: 0 },
-      { frameIndex: 1, timeSec: 0.1, y: 0 },
-      { frameIndex: 2, timeSec: 1, y: 100 },
-      { frameIndex: 3, timeSec: 1.1, y: 100 },
-    ];
-    const filtered = lowPassSamples(samples, 20, {
-      sigmaSec: 1,
-      radiusSec: 3,
-      maxGapSec: 0.75,
-    });
-    filtered.forEach((sample, index) => {
-      expect(sample.y).toBeCloseTo([0, 0, 100, 100][index], 12);
-    });
   });
 
   test("temporal coverage reports long gaps instead of counting only samples", () => {
@@ -324,7 +273,7 @@ describe("filtered main-wave detection", () => {
     expect(components[0].cycleCount).toBeGreaterThanOrEqual(2);
   });
 
-  test("filters short bounce and slow drift before choosing the main wave", () => {
+  test("picks the main wave out of short bounce and slow drift", () => {
     const fps = 10;
     const durationSec = 40;
     const samples = makeSamples(durationSec * fps, fps, (t) =>
@@ -332,14 +281,9 @@ describe("filtered main-wave detection", () => {
       18 * Math.sin((2 * Math.PI * t) / 20 - 0.8) +
       8 * Math.sin((2 * Math.PI * t) / 0.8 + 0.4)
     );
-    const filtered = bandPassSamples(samples, fps, {
-      fastSigmaSec: 0.45,
-      fastRadiusSec: 1.35,
-      slowSigmaSec: 2,
-      slowRadiusSec: 6,
-    });
-
-    const components = estimateDominantPeriods(filtered, fps, {
+    // No filtering: the fit's own C + D*t absorbs the drift, and the 0.8 s
+    // bounce is simply a weaker component than the 3.6 s wave.
+    const components = estimateDominantPeriods(samples, fps, {
       minPeriodSec: 3,
       maxPeriodSec: 20,
       maxComponents: 1,
@@ -358,13 +302,7 @@ describe("filtered main-wave detection", () => {
       6 * Math.sin((2 * Math.PI * t) / 0.7 - 0.3) +
       10 * Math.sin((2 * Math.PI * t) / 20 + 0.9)
     );
-    const filtered = bandPassSamples(samples, fps, {
-      fastSigmaSec: 0.45,
-      fastRadiusSec: 1.35,
-      slowSigmaSec: 2,
-      slowRadiusSec: 6,
-    });
-    const components = estimateDominantPeriods(filtered, fps, {
+    const components = estimateDominantPeriods(samples, fps, {
       minPeriodSec: 3,
       maxPeriodSec: 20,
       maxComponents: 1,
@@ -472,5 +410,130 @@ describe("pitch correction", () => {
     expect(Math.abs(zBelow - 10 * Math.cos(Math.atan(200 / 1920)))).toBeLessThan(
       1e-6
     );
+  });
+});
+
+describe("motion faster than the search floor", () => {
+  const FPS = 20;
+  function sine(periodSec: number) {
+    return Array.from({ length: 25 * FPS }, (_unused, index) => {
+      const timeSec = index / FPS;
+      return {
+        frameIndex: index,
+        timeSec,
+        y: 100 * Math.sin((2 * Math.PI * timeSec) / periodSec),
+      };
+    });
+  }
+  const search = (samples: ReturnType<typeof sine>, lo: number, hi: number) =>
+    estimateDominantPeriods(
+      dropRapidOutliers(samples, FPS).samples,
+      FPS,
+      {
+        minPeriodSec: lo,
+        maxPeriodSec: hi,
+        coarseStepSec: 0.1,
+        maxComponents: 3,
+        cycleWindowSec: 25,
+        minCycleCount: 2,
+      }
+    );
+
+  test("is never reported as sitting on the search floor", () => {
+    // The bug: with no left neighbour, the lowest candidate always passed the
+    // peak test, so motion below the range was pinned to the bottom of it.
+    for (const truePeriod of [2.5, 2.0, 1.6]) {
+      for (const component of search(sine(truePeriod), 3, 10)) {
+        expect(component.period).toBeGreaterThan(3.2);
+      }
+    }
+  });
+
+  test("is measured correctly once the range reaches it", () => {
+    for (const truePeriod of [2.5, 2.0, 1.6]) {
+      const component = search(sine(truePeriod), 1.5, 15)[0];
+      expect(component).toBeDefined();
+      expect(component.period).toBeCloseTo(truePeriod, 1);
+    }
+  });
+
+  test("widening the range does not disturb a normal wave", () => {
+    // The point is that the wider search returns what the narrow one did.
+    // Long periods read a couple of percent low either way, a pre-existing
+    // bias from the slow drift filter rather than anything to do with range.
+    for (const truePeriod of [4, 5, 8]) {
+      const narrow = search(sine(truePeriod), 3, 10)[0];
+      const wide = search(sine(truePeriod), 1.5, 15)[0];
+      expect(wide.period).toBeCloseTo(narrow.period, 5);
+      expect(Math.abs(wide.period - truePeriod) / truePeriod).toBeLessThan(
+        0.05
+      );
+    }
+  });
+
+  test("a genuine peak just inside the floor is still found", () => {
+    // The guard must not swallow a real 3.2 s wave.
+    const component = search(sine(3.2), 3, 10)[0];
+    expect(component).toBeDefined();
+    expect(component.period).toBeCloseTo(3.2, 1);
+  });
+});
+
+describe("amplitude and period read straight off the track", () => {
+  const FPS = 20;
+  const AMPLITUDE = 60;
+  const SPIKES = new Set([30, 120, 210, 300, 390, 480]);
+
+  /** Wave plus drift far larger than itself, noise, and detection spikes. */
+  function messyTrack(periodSec: number) {
+    let seed = 11;
+    const noise = () =>
+      ((seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32 - 0.5);
+    return Array.from({ length: 25 * FPS }, (_unused, index) => {
+      const timeSec = index / FPS;
+      return {
+        frameIndex: index,
+        timeSec,
+        y:
+          AMPLITUDE * Math.sin((2 * Math.PI * timeSec) / periodSec) +
+          16 * timeSec +
+          8 * noise() +
+          (SPIKES.has(index) ? 250 : 0),
+      };
+    });
+  }
+
+  test.each([4, 5, 6, 8, 10])(
+    "a %s second wave gives back its own period and amplitude",
+    (truePeriod) => {
+      const clean = dropRapidOutliers(messyTrack(truePeriod), FPS).samples;
+      const component = estimateDominantPeriods(clean, FPS, {
+        minPeriodSec: 1.5,
+        maxPeriodSec: 15,
+        coarseStepSec: 0.1,
+        maxComponents: 1,
+        cycleWindowSec: 25,
+        minCycleCount: 2,
+      })[0];
+
+      expect(component).toBeDefined();
+      // Under the old band-pass these came back 3-8% short on period and
+      // 24-51% short on amplitude, worsening as the period grew.
+      expect(Math.abs(component.period - truePeriod) / truePeriod).toBeLessThan(
+        0.01
+      );
+      const fitted = fitSineAtFrequency(clean, FPS, 1 / component.period);
+      expect(Math.abs(fitted.amplitude - AMPLITUDE) / AMPLITUDE).toBeLessThan(
+        0.02
+      );
+    }
+  );
+
+  test("drift many times the wave height does not shift either number", () => {
+    const withDrift = dropRapidOutliers(messyTrack(6), FPS).samples;
+    const fitted = fitSineAtFrequency(withDrift, FPS, 1 / 6);
+    expect(fitted.amplitude).toBeCloseTo(AMPLITUDE, 0);
+    // The drift is reported rather than removed silently.
+    expect(fitted.drift).toBeCloseTo(16, 0);
   });
 });

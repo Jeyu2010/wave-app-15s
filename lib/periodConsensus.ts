@@ -12,6 +12,10 @@ export type WaterCellPeriodFit = {
   meanUsableFraction: number;
   periodUncertaintySec?: number;
   splitPeriodDifferenceSec?: number;
+  /** How many of the cell's appearance channels agreed on this period. */
+  agreeingChannels?: number;
+  /** Which ones, as "cell:channel", for reporting. */
+  channels?: string[];
 };
 
 /** Symmetric relative difference between two periods. */
@@ -28,7 +32,7 @@ export type PeriodEstimate = {
 };
 
 export type PeriodRejection = PeriodEstimate & {
-  reason: "harmonic" | "incompatible";
+  reason: "harmonic" | "incompatible" | "out-of-band";
   /** Ratio to the consensus, so a rejection can be read at a glance. */
   ratioToConsensus: number;
 };
@@ -97,12 +101,38 @@ function isHarmonicOf(
  */
 export function combinePeriodEstimates(
   estimates: readonly PeriodEstimate[],
-  options?: { tolerance?: number; harmonicTolerance?: number }
+  options?: {
+    tolerance?: number;
+    harmonicTolerance?: number;
+    /** Periods outside this band are measured but never calculated with. */
+    minPeriod?: number;
+    maxPeriod?: number;
+  }
 ): PeriodConsensus | null {
   const tolerance = options?.tolerance ?? PERIOD_AGREEMENT_TOLERANCE;
   const harmonicTolerance =
     options?.harmonicTolerance ?? HARMONIC_TOLERANCE;
-  const usable = estimates.filter(isUsable);
+  const minPeriod = options?.minPeriod ?? 0;
+  const maxPeriod = options?.maxPeriod ?? Infinity;
+
+  // Band rejection happens before anything else, so a period outside the
+  // usable wave range can neither seed the consensus nor shift its average.
+  // It is still reported, which is the point: the measurement is honest even
+  // when it is not something the depth model can use.
+  const outOfBand: PeriodRejection[] = [];
+  const usable: PeriodEstimate[] = [];
+  for (const estimate of estimates) {
+    if (!isUsable(estimate)) continue;
+    if (estimate.period < minPeriod || estimate.period > maxPeriod) {
+      outOfBand.push({
+        ...estimate,
+        reason: "out-of-band",
+        ratioToConsensus: 0,
+      });
+    } else {
+      usable.push(estimate);
+    }
+  }
   if (usable.length === 0) return null;
 
   // Seed on how many independent estimates agree, not on how loud any one of
@@ -138,7 +168,7 @@ export function combinePeriodEstimates(
   );
 
   const accepted: PeriodEstimate[] = [];
-  const rejected: PeriodRejection[] = [];
+  const rejected: PeriodRejection[] = [...outOfBand];
   for (const estimate of usable) {
     const ratioToConsensus =
       consensusSeed > 0 ? estimate.period / consensusSeed : 0;

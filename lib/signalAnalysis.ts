@@ -145,94 +145,6 @@ export function medianSmoothSamplesByTime(
   });
 }
 
-/**
- * Gaussian low-pass smoothing for tracked ball motion.
- *
- * The tracker can follow real short ripples riding on the ball. Those are
- * valid surface motion, but they are not the shoaling wave we want for depth.
- * This keeps long-period wave motion while strongly reducing sub-second bobs.
- */
-export function lowPassSamples(
-  samples: Sample[],
-  fps: number,
-  opts?: { sigmaSec?: number; radiusSec?: number; maxGapSec?: number }
-): Sample[] {
-  if (samples.length === 0) return [];
-  if (!(fps > 0) || !isFinite(fps)) {
-    throw new Error("FPS must be positive");
-  }
-
-  const sigmaSec = opts?.sigmaSec ?? 0.5;
-  const radiusSec = opts?.radiusSec ?? sigmaSec * 3;
-  const maxGapSec = opts?.maxGapSec ?? 0.75;
-  if (!(sigmaSec > 0) || !isFinite(sigmaSec)) {
-    throw new Error("Low-pass sigma must be positive");
-  }
-  if (!(radiusSec > 0) || !isFinite(radiusSec)) {
-    throw new Error("Low-pass radius must be positive");
-  }
-
-  const times = samples.map((sample) => sampleTimeSeconds(sample, fps));
-  const groupIds = new Array(samples.length).fill(0);
-  for (let idx = 1; idx < samples.length; idx++) {
-    groupIds[idx] =
-      groupIds[idx - 1] +
-      (times[idx] <= times[idx - 1] ||
-      times[idx] - times[idx - 1] > maxGapSec
-        ? 1
-        : 0);
-  }
-  return samples.map((sample, idx) => {
-    const centerT = times[idx];
-    let weightedY = 0;
-    let weightSum = 0;
-
-    for (let j = 0; j < samples.length; j++) {
-      if (groupIds[j] !== groupIds[idx]) continue;
-      const dt = times[j] - centerT;
-      if (Math.abs(dt) > radiusSec) continue;
-      const w = Math.exp(-0.5 * (dt / sigmaSec) ** 2);
-      weightedY += samples[j].y * w;
-      weightSum += w;
-    }
-
-    return {
-      ...sample,
-      y: weightSum > 0 ? weightedY / weightSum : sample.y,
-    };
-  });
-}
-
-export function bandPassSamples(
-  samples: Sample[],
-  fps: number,
-  opts?: {
-    fastSigmaSec?: number;
-    fastRadiusSec?: number;
-    slowSigmaSec?: number;
-    slowRadiusSec?: number;
-  }
-): Sample[] {
-  if (samples.length === 0) return [];
-
-  const fast = lowPassSamples(samples, fps, {
-    sigmaSec: opts?.fastSigmaSec ?? 0.45,
-    radiusSec: opts?.fastRadiusSec ?? 1.35,
-  });
-  const slowTrend = lowPassSamples(fast, fps, {
-    sigmaSec: opts?.slowSigmaSec ?? 2,
-    radiusSec: opts?.slowRadiusSec ?? 6,
-  });
-
-  const mean =
-    fast.reduce((sum, sample) => sum + sample.y, 0) / Math.max(fast.length, 1);
-
-  return fast.map((sample, idx) => ({
-    ...sample,
-    y: sample.y - slowTrend[idx].y + mean,
-  }));
-}
-
 /** Householder QR least-squares solve. Avoids squaring the condition number. */
 function solveLeastSquaresQR(design: number[][], values: number[]): number[] {
   const rowCount = design.length;
@@ -602,9 +514,11 @@ export function estimateDominantPeriods(
         confidence,
         cycleCount,
         cycleConfidence,
-        // cycleConfidence is already part of confidence. Applying it again
-        // disproportionately suppresses legitimate long-period candidates.
-        score: power * confidence * temporal.coverage,
+        // Evidence only. cycleConfidence, coverage and split stability all
+        // penalise long periods, so including them here drags the winning
+        // period down rather than describing how much to trust it. They stay
+        // in `confidence`, which is what the consensus weighs by.
+        score: power * fit.confidence,
         periodUncertaintySec: coarseStepSec,
         splitPeriodDifferenceSec: 0,
         temporalCoverage: temporal.coverage,
@@ -619,7 +533,16 @@ export function estimateDominantPeriods(
   }
 
   const peaks = candidates.filter((candidate, idx) => {
-    const prev = idx > 0 ? candidates[idx - 1].score : -Infinity;
+    // Both ends need guarding. At the bottom of the sweep there is no left
+    // neighbour, so a score that is merely still rising as the period falls
+    // would otherwise pass as a peak — which is how motion faster than the
+    // search floor used to be reported as sitting exactly on that floor.
+    const prev =
+      idx > 0
+        ? candidates[idx - 1].score
+        : candidate.period <= minPeriodSec + coarseStepSec / 2
+          ? Infinity
+          : -Infinity;
     const next =
       idx + 1 < candidates.length
         ? candidates[idx + 1].score
@@ -699,7 +622,7 @@ export function estimateDominantPeriods(
         confidence,
         cycleCount: refinedCycleCount,
         cycleConfidence: refinedCycleConfidence,
-        score: fit.amplitude * fit.amplitude * confidence,
+        score: fit.amplitude * fit.amplitude * fit.confidence,
         periodUncertaintySec: Math.max(
           coarseStepSec / 2,
           splitDifference / 2

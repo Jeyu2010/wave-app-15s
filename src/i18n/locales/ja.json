@@ -343,7 +343,14 @@
     "section_diag_confidence": "平均信頼度",
     "section_diag_coverage": "時間カバー率",
     "section_diag_water_cells": "測定した水面セル",
-    "section_diag_dropped": "除外した周期"
+    "section_diag_dropped": "除外した周期",
+    "diag_track_span": "移動範囲: {{horizontal}} × {{vertical}} px",
+    "diag_consensus_reason_out_of_band": "利用可能な波の範囲外",
+    "band_note_title": "波の範囲外の周期",
+    "band_note_body": "{{dropped}} は {{low}}〜{{high}} 秒の範囲外で測定されました。測定値は表示しますが、水深の計算には使いません。",
+    "section_diag_drift": "フィットが除いたドリフト",
+    "section_diag_rapid": "急な動きとして除外したサンプル",
+    "diag_water_channels": "セルごとに一致したチャンネル"
   },
   "onboarding": {
     "title": "WaveDepthの使い方",

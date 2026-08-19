@@ -706,6 +706,10 @@ function sampleWaterCell(
   const reds = [];
   const greens = [];
   const blues = [];
+  const saturations = [];
+  // Hue is circular, so it is accumulated as a vector and weighted by
+  // saturation: a near-grey pixel has a hue but it means very little.
+  let hueX = 0, hueY = 0, hueWeight = 0;
   let attempted = 0;
 
   for (
@@ -743,6 +747,15 @@ function sampleWaterCell(
       reds.push(red / total);
       greens.push(green / total);
       blues.push(blue / total);
+      const hsv = rgbToHsv(red, green, blue);
+      saturations.push(hsv.s);
+      if (hsv.s >= 2) {
+        const weight = hsv.s / 100;
+        const radians = hsv.h * Math.PI / 180;
+        hueX += Math.cos(radians) * weight;
+        hueY += Math.sin(radians) * weight;
+        hueWeight += weight;
+      }
     }
   }
 
@@ -763,6 +776,10 @@ function sampleWaterCell(
     rn: medianValue(reds),
     gn: medianValue(greens),
     bn: medianValue(blues),
+    saturation: medianValue(saturations),
+    hue: hueWeight > 0
+      ? (Math.atan2(hueY, hueX) * 180 / Math.PI + 360) % 360
+      : null,
     contrast: Math.sqrt(sumSq / luminances.length),
     usableFraction: usableFraction
   };
@@ -816,7 +833,8 @@ function measureWaterCells(
         luminance: sample.luminance,
         rn: sample.rn,
         gn: sample.gn,
-        bn: sample.bn
+        bn: sample.bn,
+        hue: sample.hue
       };
       roi.baselines[cell.id] = baseline;
     }
@@ -826,11 +844,23 @@ function measureWaterCells(
       Math.pow(sample.gn - baseline.gn, 2) +
       Math.pow(sample.bn - baseline.bn, 2)
     );
+    // Hue wraps at 360, which would put a step in the middle of the series
+    // and ruin the fit. Report it as a signed deviation from this cell's
+    // baseline hue instead, so it is a small continuous signal around zero.
+    let hueShift = 0;
+    if (sample.hue !== null && baseline.hue !== null) {
+      hueShift = ((sample.hue - baseline.hue + 540) % 360) - 180;
+    }
     out.push({
       regionId: cell.id,
       brightness:
         (sample.luminance - baseline.luminance) /
         Math.max(12, baseline.luminance),
+      saturation: sample.saturation,
+      hueShift: hueShift,
+      rn: sample.rn,
+      gn: sample.gn,
+      bn: sample.bn,
       contrast: sample.contrast,
       usableFraction: sample.usableFraction,
       baselineLuminance: baseline.luminance,
@@ -1399,6 +1429,11 @@ export async function detectBalls(
     samples: {
       regionId: string;
       brightness: number;
+      saturation: number;
+      hueShift: number;
+      rn: number;
+      gn: number;
+      bn: number;
       contrast: number;
       usableFraction: number;
       baselineLuminance?: number;

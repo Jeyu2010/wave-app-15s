@@ -343,7 +343,14 @@
     "section_diag_confidence": "Confianza media",
     "section_diag_coverage": "Cobertura temporal",
     "section_diag_water_cells": "Celdas de agua medidas",
-    "section_diag_dropped": "Periodos descartados"
+    "section_diag_dropped": "Periodos descartados",
+    "diag_track_span": "Recorrido: {{horizontal}} × {{vertical}} px",
+    "diag_consensus_reason_out_of_band": "fuera del rango de olas utilizable",
+    "band_note_title": "Periodos fuera del rango de olas",
+    "band_note_body": "{{dropped}} medido fuera de {{low}}–{{high}} s. Se muestra tal cual, pero queda fuera del cálculo de profundidad.",
+    "section_diag_drift": "Deriva eliminada por el ajuste",
+    "section_diag_rapid": "Muestras descartadas por movimiento brusco",
+    "diag_water_channels": "Canales que coincidieron, por celda"
   },
   "onboarding": {
     "title": "Cómo usar WaveDepth",

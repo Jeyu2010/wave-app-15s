@@ -127,10 +127,7 @@ export default function BallSeedScreen() {
   const displayScaleRef = useRef(displayScale);
   const zoomLevelRef = useRef(zoomLevel);
   const zoomFocusRef = useRef(zoomFocus);
-  const gestureStartRef = useRef<{
-    selection: BallCircleSelection;
-    mode: "move" | "resize";
-  } | null>(null);
+  const gestureStartRef = useRef<BallCircleSelection | null>(null);
   const canvasPanStartRef = useRef<{ x: number; y: number } | null>(null);
 
   useEffect(() => {
@@ -149,42 +146,21 @@ export default function BallSeedScreen() {
         onPanResponderGrant: (event) => {
           const selection = circleSelectionRef.current;
           if (!selection) return;
-          const displayedDiameter =
-            selection.radius * displayScaleRef.current * 2;
-          const { locationX, locationY } = event.nativeEvent;
-          const resizeZoneStart = Math.max(
-            displayedDiameter * 0.62,
-            displayedDiameter - 48
-          );
-          gestureStartRef.current = {
-            selection,
-            mode:
-              locationX >= resizeZoneStart && locationY >= resizeZoneStart
-                ? "resize"
-                : "move",
-          };
+          gestureStartRef.current = selection;
         },
         onPanResponderMove: (_event, gesture) => {
           const start = gestureStartRef.current;
           const currentFrame = frameRef.current;
           if (!start || !currentFrame) return;
           setCircleSelection(
-            start.mode === "resize"
-              ? resizeBallCircle(
-                  start.selection,
-                  (gesture.dx + gesture.dy) / 2,
-                  displayScaleRef.current,
-                  currentFrame.width,
-                  currentFrame.height
-                )
-              : moveBallCircle(
-                  start.selection,
-                  gesture.dx,
-                  gesture.dy,
-                  displayScaleRef.current,
-                  currentFrame.width,
-                  currentFrame.height
-                )
+            moveBallCircle(
+              start,
+              gesture.dx,
+              gesture.dy,
+              displayScaleRef.current,
+              currentFrame.width,
+              currentFrame.height
+            )
           );
         },
         onPanResponderRelease: () => {
@@ -639,13 +615,7 @@ export default function BallSeedScreen() {
                       },
                     ]}
                     {...circlePanResponder.panHandlers}
-                  >
-                    <View pointerEvents="none" style={styles.circleCrossH} />
-                    <View pointerEvents="none" style={styles.circleCrossV} />
-                    <View pointerEvents="none" style={styles.resizeHandle}>
-                      <View style={styles.resizeHandleDot} />
-                    </View>
-                  </View>
+                  />
                 )}
               </Pressable>
             </View>
@@ -926,37 +896,6 @@ const styles = StyleSheet.create({
     backgroundColor: "rgba(79, 195, 247, 0.12)",
     alignItems: "center",
     justifyContent: "center",
-  },
-  circleCrossH: {
-    position: "absolute",
-    width: 24,
-    height: 2,
-    borderRadius: 1,
-    backgroundColor: "rgba(255,255,255,0.9)",
-  },
-  circleCrossV: {
-    position: "absolute",
-    width: 2,
-    height: 24,
-    borderRadius: 1,
-    backgroundColor: "rgba(255,255,255,0.9)",
-  },
-  resizeHandle: {
-    position: "absolute",
-    width: 40,
-    height: 40,
-    right: -9,
-    bottom: -9,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  resizeHandleDot: {
-    width: 18,
-    height: 18,
-    borderRadius: 9,
-    borderWidth: 3,
-    borderColor: "#fff",
-    backgroundColor: "#4fc3f7",
   },
   moveControls: {
     marginTop: 10,

@@ -12,6 +12,7 @@ import { useTranslation } from "react-i18next";
 import Svg, { Circle, Polyline, Rect } from "react-native-svg";
 import { fmtInt, fmtNum } from "../src/i18n/format";
 import { computeDepth } from "../lib/depthSolver";
+import { fitTrackToPlot } from "../lib/trackPlot";
 import {
   getMeasurementResult,
   loadMeasurementResult as loadPersistedMeasurementResult,
@@ -110,7 +111,7 @@ type MeasurementDebug = {
     rejected: {
       source: string;
       period: number;
-      reason: "harmonic" | "incompatible";
+      reason: "harmonic" | "incompatible" | "out-of-band";
       ratio: number;
     }[];
   };
@@ -123,6 +124,7 @@ type MeasurementDebug = {
   waterStrip?: {
     cells: number;
     periods: number[];
+    channelsByCell?: { cell: string; agreeing: number; channels: string[] }[];
     confidence: number;
     samples: number;
     usableFraction?: number;
@@ -143,11 +145,13 @@ type MeasurementDebug = {
     used: number;
     meanConfidence: number;
     coverage: number;
+    driftPxPerSec: number;
+    rapidOutliers: number;
     waterCells: number;
     droppedPeriods: {
       source: string;
       period: number;
-      reason: "harmonic" | "incompatible";
+      reason: "harmonic" | "incompatible" | "out-of-band";
     }[];
   }[];
   sectionScales?: {
@@ -185,7 +189,7 @@ type MeasurementDebug = {
 };
 
 const TRACK_PLOT_WIDTH = 320;
-const TRACK_PLOT_HEIGHT = 112;
+const TRACK_PLOT_HEIGHT = 200;
 
 function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
@@ -712,6 +716,20 @@ function MeasurementDiagnostics({
             }
           />
           <DiagnosticRow
+            label={t("results.diag_water_channels")}
+            value={
+              debug.waterStrip.channelsByCell &&
+              debug.waterStrip.channelsByCell.length > 0
+                ? debug.waterStrip.channelsByCell
+                    .map(
+                      (entry) =>
+                        `${entry.cell}: ${entry.channels.join("/") || "—"}`
+                    )
+                    .join("\n")
+                : undefined
+            }
+          />
+          <DiagnosticRow
             label={t("results.diag_strip_confidence")}
             value={`${fmtNum(debug.waterStrip.confidence * 100, 0)}%`}
           />
@@ -936,53 +954,67 @@ function MeasurementDiagnostics({
 
       {debug.trackPath &&
         debug.trackPath.length >= 2 &&
-        isFiniteNumber(debug.imageWidth) &&
-        debug.imageWidth > 0 &&
-        isFiniteNumber(debug.imageHeight) &&
-        debug.imageHeight > 0 && (
-          <View style={styles.trackPlot}>
-            <Text style={styles.trackTitle}>{t("results.diag_track_path")}</Text>
-            <Svg
-              width="100%"
-              height={TRACK_PLOT_HEIGHT}
-              viewBox={`0 0 ${TRACK_PLOT_WIDTH} ${TRACK_PLOT_HEIGHT}`}
-            >
-              <Rect
-                x="0"
-                y="0"
-                width={TRACK_PLOT_WIDTH}
+        (() => {
+          // One scale for both axes: the drawn shape is the real shape. The
+          // view zooms to the motion, so its extent is captioned below.
+          const fit = fitTrackToPlot(
+            debug.trackPath,
+            TRACK_PLOT_WIDTH,
+            TRACK_PLOT_HEIGHT
+          );
+          const projected = debug.trackPath.map((point) => ({
+            ...fit.project(point),
+            c: point.c,
+            f: point.f,
+          }));
+          return (
+            <View style={styles.trackPlot}>
+              <Text style={styles.trackTitle}>
+                {t("results.diag_track_path")}
+              </Text>
+              <Svg
+                width="100%"
                 height={TRACK_PLOT_HEIGHT}
-                rx="7"
-                fill="#08111d"
-                stroke="#20344f"
-                strokeWidth="1"
-              />
-              <Polyline
-                points={debug.trackPath
-                  .map(
-                    (point) =>
-                      `${(point.x / debug.imageWidth!) * TRACK_PLOT_WIDTH},${
-                        (point.y / debug.imageHeight!) * TRACK_PLOT_HEIGHT
-                      }`
-                  )
-                  .join(" ")}
-                fill="none"
-                stroke="#4fc3f7"
-                strokeWidth="2"
-              />
-              {debug.trackPath.map((point, index) => (
-                <Circle
-                  key={`${point.f}-${index}`}
-                  cx={(point.x / debug.imageWidth!) * TRACK_PLOT_WIDTH}
-                  cy={(point.y / debug.imageHeight!) * TRACK_PLOT_HEIGHT}
-                  r={index === 0 ? 3.5 : 2.25}
-                  fill={index === 0 ? "#1D9E75" : "#ff4d57"}
-                  opacity={Math.max(0.35, Math.min(1, point.c))}
+                viewBox={`0 0 ${TRACK_PLOT_WIDTH} ${TRACK_PLOT_HEIGHT}`}
+              >
+                <Rect
+                  x="0"
+                  y="0"
+                  width={TRACK_PLOT_WIDTH}
+                  height={TRACK_PLOT_HEIGHT}
+                  rx="7"
+                  fill="#08111d"
+                  stroke="#20344f"
+                  strokeWidth="1"
                 />
-              ))}
-            </Svg>
-          </View>
-        )}
+                <Polyline
+                  points={projected
+                    .map((point) => `${point.x},${point.y}`)
+                    .join(" ")}
+                  fill="none"
+                  stroke="#4fc3f7"
+                  strokeWidth="2"
+                />
+                {projected.map((point, index) => (
+                  <Circle
+                    key={`${point.f}-${index}`}
+                    cx={point.x}
+                    cy={point.y}
+                    r={index === 0 ? 3.5 : 2.25}
+                    fill={index === 0 ? "#1D9E75" : "#ff4d57"}
+                    opacity={Math.max(0.35, Math.min(1, point.c))}
+                  />
+                ))}
+              </Svg>
+              <Text style={styles.trackCaption}>
+                {t("results.diag_track_span", {
+                  horizontal: fmtInt(Math.round(fit.spanX)),
+                  vertical: fmtInt(Math.round(fit.spanY)),
+                })}
+              </Text>
+            </View>
+          );
+        })()}
     </View>
   );
 }
@@ -1189,6 +1221,31 @@ export default function ResultsScreen() {
       </View>
 
       {debug?.periodConsensus &&
+        debug.periodConsensus.rejected.some(
+          (estimate) => estimate.reason === "out-of-band"
+        ) &&
+        isFiniteNumber(debug.calculationPeriod) && (
+          <View style={styles.periodAverageCard}>
+            <Text style={styles.periodAverageTitle}>
+              {t("results.band_note_title")}
+            </Text>
+            <Text style={styles.periodAverageText}>
+              {t("results.band_note_body", {
+                low: 3,
+                high: 10,
+                dropped: debug.periodConsensus.rejected
+                  .filter((estimate) => estimate.reason === "out-of-band")
+                  .map(
+                    (estimate) =>
+                      `${estimate.source} ${fmtNum(estimate.period, 2)} s`
+                  )
+                  .join(", "),
+              })}
+            </Text>
+          </View>
+        )}
+
+      {debug?.periodConsensus &&
         debug.periodConsensus.rejected.length > 0 &&
         isFiniteNumber(debug.calculationPeriod) && (
           <View style={styles.periodAverageCard}>
@@ -1351,6 +1408,14 @@ export default function ResultsScreen() {
               <SectionRow
                 label={t("results.section_diag_coverage")}
                 value={`${fmtNum(row.sectionDiag.coverage * 100, 0)}%`}
+              />
+              <SectionRow
+                label={t("results.section_diag_drift")}
+                value={`${fmtNum(row.sectionDiag.driftPxPerSec, 2)} px/s`}
+              />
+              <SectionRow
+                label={t("results.section_diag_rapid")}
+                value={fmtInt(row.sectionDiag.rapidOutliers)}
               />
               <SectionRow
                 label={t("results.section_diag_water_cells")}
@@ -1590,6 +1655,13 @@ const styles = StyleSheet.create({
     borderTopColor: "#26364b",
     marginTop: 7,
     paddingTop: 7,
+  },
+  trackCaption: {
+    color: "#5a7a9a",
+    fontSize: 11,
+    marginTop: 6,
+    textAlign: "center",
+    fontVariant: ["tabular-nums"],
   },
   trackTitle: {
     color: "#c8d6e5",

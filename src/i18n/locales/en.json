@@ -343,7 +343,14 @@
     "section_diag_confidence": "Mean confidence",
     "section_diag_coverage": "Time coverage",
     "section_diag_water_cells": "Water cells measured",
-    "section_diag_dropped": "Periods dropped"
+    "section_diag_dropped": "Periods dropped",
+    "diag_track_span": "Motion span: {{horizontal}} × {{vertical}} px",
+    "diag_consensus_reason_out_of_band": "outside the usable wave range",
+    "band_note_title": "Periods outside the wave range",
+    "band_note_body": "{{dropped}} measured outside {{low}}–{{high}} s. Shown as measured, but left out of the depth calculation.",
+    "section_diag_drift": "Drift removed by the fit",
+    "section_diag_rapid": "Samples dropped as rapid movement",
+    "diag_water_channels": "Channels that agreed, per cell"
   },
   "onboarding": {
     "title": "How to use WaveDepth",

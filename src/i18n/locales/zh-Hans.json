@@ -343,7 +343,14 @@
     "section_diag_confidence": "平均置信度",
     "section_diag_coverage": "时间覆盖率",
     "section_diag_water_cells": "已测量水面格",
-    "section_diag_dropped": "剔除的周期"
+    "section_diag_dropped": "剔除的周期",
+    "diag_track_span": "运动范围：{{horizontal}} × {{vertical}} px",
+    "diag_consensus_reason_out_of_band": "超出可用波浪范围",
+    "band_note_title": "超出波浪范围的周期",
+    "band_note_body": "{{dropped}} 的测量值落在 {{low}}–{{high}} 秒之外。仍会显示测量结果，但不参与水深计算。",
+    "section_diag_drift": "拟合去除的漂移",
+    "section_diag_rapid": "作为剧烈运动剔除的样本",
+    "diag_water_channels": "各格中一致的通道"
   },
   "onboarding": {
     "title": "WaveDepth 使用说明",

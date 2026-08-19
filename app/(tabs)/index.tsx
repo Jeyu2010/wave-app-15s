@@ -4,6 +4,7 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  Image,
   Linking,
 } from "react-native";
 import { useTranslation } from "react-i18next";
@@ -45,6 +46,12 @@ export default function HomeScreen() {
       style={styles.container}
       contentContainerStyle={styles.content}
     >
+      <Image
+        source={require("@/assets/images/home-hero.png")}
+        style={styles.hero}
+        resizeMode="cover"
+      />
+
       <View style={styles.eyebrowRow}>
         <View style={styles.eyebrowDot} />
         <Text style={styles.eyebrow}>{t("home.eyebrow")}</Text>
@@ -121,6 +128,13 @@ export default function HomeScreen() {
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: "#0a0e17" },
   content: { padding: 20, paddingTop: 60, paddingBottom: 60 },
+  hero: {
+    width: "100%",
+    height: 180,
+    borderRadius: 14,
+    marginBottom: 22,
+    backgroundColor: "#111e2e",
+  },
   eyebrowRow: {
     flexDirection: "row",
     alignItems: "center",
