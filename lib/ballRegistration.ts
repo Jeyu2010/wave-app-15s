@@ -11,6 +11,8 @@ export const BALL_CIRCLE_NUDGE_DISPLAY_PX = 2;
 export const BALL_CIRCLE_RESIZE_DISPLAY_PX = 2;
 export const MIN_BALL_CIRCLE_ZOOM = 1;
 export const MAX_BALL_CIRCLE_ZOOM = 10;
+/** Full-scale end of the size slider, as a ball diameter in image pixels. */
+export const MAX_BALL_DIAMETER_PX = 3000;
 export const BALL_CIRCLE_ZOOM_STEP = 1;
 
 export type BallCircleViewportTransform = {
@@ -186,6 +188,44 @@ export function moveBallCircle(
   );
 }
 
+/** Largest radius that still keeps the circle inside the image. */
+function maximumRadiusAt(
+  selection: BallCircleSelection,
+  imageWidth: number,
+  imageHeight: number
+): number {
+  return Math.max(
+    MIN_BALL_CIRCLE_RADIUS_PX,
+    Math.min(
+      selection.x,
+      imageWidth - selection.x,
+      selection.y,
+      imageHeight - selection.y
+    )
+  );
+}
+
+/**
+ * Sets the radius outright, in image pixels. Used by the size slider, where
+ * the knob position names a diameter rather than nudging the current one.
+ */
+export function setBallCircleRadius(
+  selection: BallCircleSelection,
+  radiusPx: number,
+  imageWidth: number,
+  imageHeight: number
+): BallCircleSelection {
+  const maximumAtCenter = maximumRadiusAt(selection, imageWidth, imageHeight);
+  return {
+    ...selection,
+    radius: clamp(
+      Number.isFinite(radiusPx) ? radiusPx : selection.radius,
+      Math.min(MIN_BALL_CIRCLE_RADIUS_PX, maximumAtCenter),
+      maximumAtCenter
+    ),
+  };
+}
+
 export function resizeBallCircle(
   selection: BallCircleSelection,
   displayRadiusDelta: number,
@@ -197,23 +237,12 @@ export function resizeBallCircle(
     Number.isFinite(imageToDisplayScale) && imageToDisplayScale > 0
       ? imageToDisplayScale
       : 1;
-  const maximumAtCenter = Math.max(
-    MIN_BALL_CIRCLE_RADIUS_PX,
-    Math.min(
-      selection.x,
-      imageWidth - selection.x,
-      selection.y,
-      imageHeight - selection.y
-    )
+  return setBallCircleRadius(
+    selection,
+    selection.radius + displayRadiusDelta / scale,
+    imageWidth,
+    imageHeight
   );
-  return {
-    ...selection,
-    radius: clamp(
-      selection.radius + displayRadiusDelta / scale,
-      Math.min(MIN_BALL_CIRCLE_RADIUS_PX, maximumAtCenter),
-      maximumAtCenter
-    ),
-  };
 }
 
 /** Accepts both decimal-point and decimal-comma iPhone keyboards. */

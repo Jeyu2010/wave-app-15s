@@ -34,17 +34,19 @@ import {
   BALL_CIRCLE_NUDGE_DISPLAY_PX,
   BALL_CIRCLE_RESIZE_DISPLAY_PX,
   MAX_BALL_CIRCLE_ZOOM,
+  MAX_BALL_DIAMETER_PX,
   MIN_BALL_CIRCLE_ZOOM,
   ballCircleViewportTransform,
   clampBallCircle,
   createInitialBallCircle,
   moveBallCircle,
   resizeBallCircle,
+  setBallCircleRadius,
   stepBallCircleZoom,
   viewportPointToImagePoint,
 } from "../lib/ballRegistration";
 import type { BallCircleSelection } from "../lib/ballRegistration";
-import { BallSizeDrag } from "../components/ball-size-drag";
+import { BallSizeSlider } from "../components/ball-size-slider";
 
 export default function BallSeedScreen() {
   const router = useRouter();
@@ -362,21 +364,14 @@ export default function BallSeedScreen() {
     );
   }
 
-  const sizeDragStartRef = useRef<BallCircleSelection | null>(null);
-
-  function beginSizeDrag() {
-    sizeDragStartRef.current = circleSelectionRef.current;
-  }
-
-  function applySizeDrag(displayRadiusDelta: number) {
-    const start = sizeDragStartRef.current;
+  function applySizeSlider(diameterPx: number) {
     const currentFrame = frameRef.current;
+    const start = circleSelectionRef.current;
     if (!start || !currentFrame) return;
     setCircleSelection(
-      resizeBallCircle(
+      setBallCircleRadius(
         start,
-        displayRadiusDelta,
-        displayScaleRef.current,
+        diameterPx / 2,
         currentFrame.width,
         currentFrame.height
       )
@@ -738,10 +733,11 @@ export default function BallSeedScreen() {
             </View>
 
             <View style={styles.sizeDragRow}>
-              <BallSizeDrag
+              <BallSizeSlider
+                value={seedRadius * 2}
+                maximum={MAX_BALL_DIAMETER_PX}
                 accessibilityLabel={t("ballRegister.circle_drag_size")}
-                onStart={beginSizeDrag}
-                onDrag={applySizeDrag}
+                onChange={applySizeSlider}
               />
             </View>
 

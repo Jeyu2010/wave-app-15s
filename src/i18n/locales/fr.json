@@ -151,7 +151,7 @@
     "color_blue": "bleue",
     "color_purple": "violette",
     "color_pink": "rose",
-    "circle_drag_size": "Faites glisser vers la gauche ou la droite pour redimensionner",
+    "circle_drag_size": "Curseur de taille de la balle, de 0 à 3000 pixels",
     "circle_size_value": "{{pixels}} px"
   },
   "processing": {

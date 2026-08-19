@@ -151,7 +151,7 @@
     "color_blue": "azul",
     "color_purple": "morada",
     "color_pink": "rosa",
-    "circle_drag_size": "Arrastra a izquierda o derecha para cambiar el tamaño",
+    "circle_drag_size": "Control de tamaño de la pelota, de 0 a 3000 píxeles",
     "circle_size_value": "{{pixels}} px"
   },
   "processing": {

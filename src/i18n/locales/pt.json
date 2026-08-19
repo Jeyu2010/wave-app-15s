@@ -151,7 +151,7 @@
     "color_blue": "azul",
     "color_purple": "roxa",
     "color_pink": "rosa",
-    "circle_drag_size": "Arraste para a esquerda ou direita para redimensionar",
+    "circle_drag_size": "Controle de tamanho da bola, de 0 a 3000 pixels",
     "circle_size_value": "{{pixels}} px"
   },
   "processing": {

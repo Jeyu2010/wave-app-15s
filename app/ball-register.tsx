@@ -27,14 +27,16 @@ import {
 import {
   BALL_CIRCLE_NUDGE_DISPLAY_PX,
   BALL_CIRCLE_RESIZE_DISPLAY_PX,
+  MAX_BALL_DIAMETER_PX,
   clampBallCircle,
   createInitialBallCircle,
   moveBallCircle,
   parseBallDiameterMeters,
   resizeBallCircle,
+  setBallCircleRadius,
 } from "../lib/ballRegistration";
 import type { BallCircleSelection } from "../lib/ballRegistration";
-import { BallSizeDrag } from "../components/ball-size-drag";
+import { BallSizeSlider } from "../components/ball-size-slider";
 
 type RegisteredBall = {
   id: number;
@@ -253,21 +255,14 @@ export default function BallRegisterScreen() {
     );
   }
 
-  const sizeDragStartRef = useRef<BallCircleSelection | null>(null);
-
-  function beginSizeDrag() {
-    sizeDragStartRef.current = circleSelectionRef.current;
-  }
-
-  function applySizeDrag(displayRadiusDelta: number) {
-    const start = sizeDragStartRef.current;
+  function applySizeSlider(diameterPx: number) {
     const dimensions = imgDimsRef.current;
+    const start = circleSelectionRef.current;
     if (!start || !dimensions) return;
     setCircleSelection(
-      resizeBallCircle(
+      setBallCircleRadius(
         start,
-        displayRadiusDelta,
-        photoScaleRef.current,
+        diameterPx / 2,
         dimensions.width,
         dimensions.height
       )
@@ -641,11 +636,12 @@ export default function BallRegisterScreen() {
             </View>
 
             <View style={styles.sizeDragRow}>
-              <BallSizeDrag
+              <BallSizeSlider
                 disabled={detecting}
+                value={selectedRadius * 2}
+                maximum={MAX_BALL_DIAMETER_PX}
                 accessibilityLabel={t("ballRegister.circle_drag_size")}
-                onStart={beginSizeDrag}
-                onDrag={applySizeDrag}
+                onChange={applySizeSlider}
               />
             </View>
 

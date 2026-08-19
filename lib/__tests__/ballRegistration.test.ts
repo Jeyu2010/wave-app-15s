@@ -12,6 +12,8 @@ import {
   resizeBallCircle,
   stepBallCircleZoom,
   viewportPointToImagePoint,
+  MAX_BALL_DIAMETER_PX,
+  setBallCircleRadius,
 } from "../ballRegistration";
 
 describe("ball registration circle", () => {
@@ -140,4 +142,68 @@ describe("ball diameter input", () => {
       expect(parseBallDiameterMeters(input)).toBeUndefined();
     }
   );
+});
+
+describe("absolute size slider", () => {
+  const IMAGE_W = 1080;
+  const IMAGE_H = 1920;
+  const centre = { x: 540, y: 960, radius: 40 };
+
+  test("the knob position names the diameter directly", () => {
+    // Half way along a 0-3000 track means a 1500 px ball, subject to the
+    // circle still fitting inside the image.
+    // 0 is covered separately: it clamps up to the smallest usable circle.
+    for (const [fraction, diameter] of [
+      [0.02, 60],
+      [0.1, 300],
+      [0.25, 750],
+    ] as [number, number][]) {
+      const wanted = fraction * MAX_BALL_DIAMETER_PX;
+      expect(wanted).toBeCloseTo(diameter, 6);
+      const next = setBallCircleRadius(
+        centre,
+        wanted / 2,
+        IMAGE_W,
+        IMAGE_H
+      );
+      expect(next.radius * 2).toBeCloseTo(diameter, 6);
+    }
+  });
+
+  test("is absolute, not cumulative", () => {
+    // Setting the same value twice must not double it, which is what made the
+    // previous relative control drift.
+    const once = setBallCircleRadius(centre, 150, IMAGE_W, IMAGE_H);
+    const twice = setBallCircleRadius(once, 150, IMAGE_W, IMAGE_H);
+    expect(twice.radius).toBe(once.radius);
+  });
+
+  test("the far left end gives the smallest usable circle, not zero", () => {
+    const next = setBallCircleRadius(centre, 0, IMAGE_W, IMAGE_H);
+    expect(next.radius).toBeGreaterThan(0);
+    expect(next.radius).toBeLessThanOrEqual(3);
+  });
+
+  test("clamps to what actually fits in the image", () => {
+    const next = setBallCircleRadius(
+      centre,
+      MAX_BALL_DIAMETER_PX / 2,
+      IMAGE_W,
+      IMAGE_H
+    );
+    // Centred in a 1080-wide frame, the circle cannot exceed 540 px radius.
+    expect(next.radius).toBe(540);
+    expect(next.x).toBe(centre.x);
+    expect(next.y).toBe(centre.y);
+  });
+
+  test("respects a centre near the edge", () => {
+    const nearEdge = { x: 60, y: 960, radius: 20 };
+    const next = setBallCircleRadius(nearEdge, 400, IMAGE_W, IMAGE_H);
+    expect(next.radius).toBe(60);
+  });
+
+  test("ignores a non-finite request instead of corrupting the circle", () => {
+    expect(setBallCircleRadius(centre, NaN, IMAGE_W, IMAGE_H).radius).toBe(40);
+  });
 });
