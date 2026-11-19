@@ -73,7 +73,7 @@
     "nav_title": "Mark ball",
     "back": "← Back",
     "title": "Mark the ball",
-    "subtitle": "Fit the blue circle to the ball on this section's anchor frame. Zoom up to 10× and drag the photo to pan. Use the arrows and −/+ for fine adjustments.",
+    "subtitle": "Fit the blue circle to the ball on this section's anchor frame, then tap Snap to ball edge to lock it onto the ball's outline. Zoom up to 10× and drag the photo to pan. Use the arrows and −/+ for fine adjustments.",
     "error_load": "Could not load this section's anchor frame.",
     "loading": "Loading video frame",
     "frame_time": "Frame at {{seconds}} s",
@@ -81,7 +81,16 @@
     "section_progress": "Section {{current}} of {{total}}",
     "previous_section": "Previous section",
     "next_section": "Save and continue",
-    "error_profile": "Could not read the ball colors from this frame."
+    "error_profile": "Could not read the ball colors from this frame.",
+    "snap_edge": "Snap to ball edge",
+    "edge_fit_label": "Edge fit",
+    "edge_fit_value": "{{percent}}%",
+    "edge_fit_good": "The circle sits on the ball's edge.",
+    "edge_fit_fair": "Nearly there. Tap Snap to ball edge, or adjust the circle.",
+    "edge_fit_poor": "The circle isn't on the ball's edge yet. Tap Snap to ball edge, or adjust the circle.",
+    "edge_fit_none": "No clear ball edge found. Put the circle on the ball, or fit it by hand if a wave covers part of it.",
+    "edge_fit_checking": "Checking the edge…",
+    "snapped_accessibility": "Ball edge found by the app"
   },
   "manual": {
     "title": "Wave → Depth",

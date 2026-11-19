@@ -73,7 +73,7 @@
     "nav_title": "Marcar bola",
     "back": "← Atrás",
     "title": "Marca la bola",
-    "subtitle": "Ajusta el círculo azul a la pelota en el fotograma de referencia de esta sección. Amplía hasta 10× y arrastra la foto para desplazarla. Usa las flechas y −/+ para ajustes finos.",
+    "subtitle": "Ajusta el círculo azul a la pelota en el fotograma de referencia de esta sección y toca Ajustar al borde para fijarlo al contorno de la pelota. Amplía hasta 10× y arrastra la foto para desplazarla. Usa las flechas y −/+ para ajustes finos.",
     "error_load": "No se pudo cargar el fotograma de referencia de esta sección.",
     "loading": "Cargando fotograma",
     "frame_time": "Fotograma a {{seconds}} s",
@@ -81,7 +81,16 @@
     "section_progress": "Sección {{current}} de {{total}}",
     "previous_section": "Sección anterior",
     "next_section": "Guardar y continuar",
-    "error_profile": "No se pudieron leer los colores de la pelota en este fotograma."
+    "error_profile": "No se pudieron leer los colores de la pelota en este fotograma.",
+    "snap_edge": "Ajustar al borde",
+    "edge_fit_label": "Ajuste al borde",
+    "edge_fit_value": "{{percent}} %",
+    "edge_fit_good": "El círculo está sobre el borde de la pelota.",
+    "edge_fit_fair": "Casi. Toca Ajustar al borde o corrige el círculo.",
+    "edge_fit_poor": "El círculo aún no está sobre el borde de la pelota. Toca Ajustar al borde o corrige el círculo.",
+    "edge_fit_none": "No se encontró un borde claro. Coloca el círculo sobre la pelota o ajústalo a mano si una ola la cubre en parte.",
+    "edge_fit_checking": "Comprobando el borde…",
+    "snapped_accessibility": "Borde de la pelota encontrado por la app"
   },
   "manual": {
     "title": "Ola → Profundidad",

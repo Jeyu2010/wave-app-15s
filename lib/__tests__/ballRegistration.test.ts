@@ -14,6 +14,8 @@ import {
   viewportPointToImagePoint,
   MAX_BALL_DIAMETER_PX,
   setBallCircleRadius,
+  ballEdgeFitLevel,
+  ballFillZoom,
 } from "../ballRegistration";
 
 describe("ball registration circle", () => {
@@ -205,5 +207,31 @@ describe("absolute size slider", () => {
 
   test("ignores a non-finite request instead of corrupting the circle", () => {
     expect(setBallCircleRadius(centre, NaN, IMAGE_W, IMAGE_H).radius).toBe(40);
+  });
+});
+
+describe("Circling2 edge-fit helpers", () => {
+  test("bands the edge-fit meter into good, fair and poor", () => {
+    expect(ballEdgeFitLevel(0.95)).toBe("good");
+    expect(ballEdgeFitLevel(0.8)).toBe("good");
+    expect(ballEdgeFitLevel(0.6)).toBe("fair");
+    expect(ballEdgeFitLevel(0.2)).toBe("poor");
+    expect(ballEdgeFitLevel(NaN)).toBe("poor");
+  });
+
+  test("zooms a far ball in until it fills about half the viewer", () => {
+    // 1080x1920 frame in a 366x420 viewer: fitted scale 420/1920.
+    const zoom = ballFillZoom(7, 1080, 1920, 366, 420);
+    expect(Number.isInteger(zoom)).toBe(true);
+    expect(zoom).toBe(MAX_BALL_CIRCLE_ZOOM);
+    const near = ballFillZoom(150, 1080, 1920, 366, 420);
+    const onScreenDiameter = 2 * 150 * (420 / 1920) * near;
+    expect(onScreenDiameter).toBeLessThanOrEqual(0.5 * 366 + 1e-9);
+    expect(onScreenDiameter * ((near + 1) / near)).toBeGreaterThan(0.5 * 366);
+  });
+
+  test("never zooms out below the fitted view", () => {
+    expect(ballFillZoom(2000, 1080, 1920, 366, 420)).toBe(MIN_BALL_CIRCLE_ZOOM);
+    expect(ballFillZoom(0, 1080, 1920, 366, 420)).toBe(MIN_BALL_CIRCLE_ZOOM);
   });
 });

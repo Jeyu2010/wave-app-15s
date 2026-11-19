@@ -76,6 +76,35 @@ const WATER_SPECULAR_LUMINANCE = 235;
 const WATER_SPECULAR_CHROMA = 28;
 // Above this the cell no longer looks like the water it was baselined on.
 const WATER_CHROMA_STABLE_DISTANCE = 0.12;
+// Circling2 edge snap. Rays from the drawn circle's centre find where the
+// ball's colour gives way to the water's, to a fraction of a pixel; a circle
+// fitted to those edge points becomes the suggested PXD2 circle.
+const EDGE_SNAP_RAYS = 96;
+const EDGE_SNAP_STEP_PX = 0.25;
+// Each side of a ray sample is averaged over this length before the
+// inside-minus-outside drop is taken, so JPEG noise doesn't pick the edge.
+const EDGE_SNAP_WINDOW_PX = 1.5;
+// How far either side of the current radius a ray looks: wide on the first
+// pass so a roughly drawn circle still finds the edge, then tight.
+const EDGE_SNAP_FIRST_SPAN_RATIO = 0.6;
+const EDGE_SNAP_REFINE_SPAN_RATIO = 0.25;
+const EDGE_SNAP_MIN_SPAN_PX = 3;
+const EDGE_SNAP_PASSES = 3;
+// Ball colour is read inside this share of the radius, water in a ring
+// just past the search span.
+const EDGE_SNAP_INSIDE_RATIO = 0.5;
+// RGB distance between ball and water below which there is no edge to find.
+const EDGE_SNAP_MIN_CONTRAST = 20;
+// Smallest drop across a ray, as a share of the ball-to-water contrast.
+const EDGE_SNAP_MIN_DROP = 0.3;
+const EDGE_SNAP_MIN_INLIER_PX = 0.75;
+// The fitted circle must be backed by this share of the rays, spread over
+// at least this many of eight compass sectors.
+const EDGE_SNAP_MIN_SUPPORT = 0.55;
+const EDGE_SNAP_MIN_SECTORS = 6;
+// A drawn outline point counts as on the edge within this distance of it.
+const EDGE_ON_CIRCLE_PX = 0.75;
+const EDGE_ON_CIRCLE_RATIO = 0.03;
 
 function rgbToHsv(r, g, b) {
   r /= 255; g /= 255; b /= 255;
@@ -760,6 +789,259 @@ function fitKnownRadiusCenter(mask, w, h, blob, radius) {
   return { x: cx, y: cy };
 }
 
+// ---- CIRCLING2 EDGE SNAP ----
+
+/** RGB at a sub-pixel point; pixel centres sit at integer + 0.5. */
+function sampleRgbBilinear(image, x, y) {
+  const fx = x - 0.5;
+  const fy = y - 0.5;
+  const x0 = Math.floor(fx);
+  const y0 = Math.floor(fy);
+  if (x0 < 0 || y0 < 0 || x0 + 1 >= image.width || y0 + 1 >= image.height) {
+    return null;
+  }
+  const tx = fx - x0;
+  const ty = fy - y0;
+  const data = image.data;
+  const i00 = (y0 * image.width + x0) * 4;
+  const i01 = i00 + image.width * 4;
+  const out = [0, 0, 0];
+  for (let c = 0; c < 3; c++) {
+    const top = data[i00 + c] * (1 - tx) + data[i00 + 4 + c] * tx;
+    const bottom = data[i01 + c] * (1 - tx) + data[i01 + 4 + c] * tx;
+    out[c] = top * (1 - ty) + bottom * ty;
+  }
+  return out;
+}
+
+/** Mean RGB of the pixels whose centres lie between two radii. */
+function meanRgbInRing(image, cx, cy, innerRadius, outerRadius) {
+  const minX = Math.max(0, Math.floor(cx - outerRadius));
+  const maxX = Math.min(image.width - 1, Math.ceil(cx + outerRadius));
+  const minY = Math.max(0, Math.floor(cy - outerRadius));
+  const maxY = Math.min(image.height - 1, Math.ceil(cy + outerRadius));
+  const sum = [0, 0, 0];
+  let count = 0;
+  for (let y = minY; y <= maxY; y++) {
+    for (let x = minX; x <= maxX; x++) {
+      const distance = Math.hypot(x + 0.5 - cx, y + 0.5 - cy);
+      if (distance < innerRadius || distance > outerRadius) continue;
+      const index = (y * image.width + x) * 4;
+      sum[0] += image.data[index];
+      sum[1] += image.data[index + 1];
+      sum[2] += image.data[index + 2];
+      count++;
+    }
+  }
+  if (count === 0) return null;
+  return [sum[0] / count, sum[1] / count, sum[2] / count];
+}
+
+/**
+ * Distance along one ray to the ball's edge: the point where the colour,
+ * projected onto the ball-minus-water direction, drops the most. The drop is
+ * taken between windows either side of each sample and its peak refined to a
+ * fraction of a sample, which puts it at the middle of a blurred edge.
+ */
+function edgeAlongRay(image, cx, cy, ux, uy, sMin, sMax, outside, axis) {
+  const values = [];
+  for (let s = sMin; s <= sMax + 1e-9; s += EDGE_SNAP_STEP_PX) {
+    const rgb = sampleRgbBilinear(image, cx + ux * s, cy + uy * s);
+    if (!rgb) return null;
+    values.push(
+      (rgb[0] - outside[0]) * axis[0] +
+      (rgb[1] - outside[1]) * axis[1] +
+      (rgb[2] - outside[2]) * axis[2]
+    );
+  }
+  const half = Math.max(1, Math.round(EDGE_SNAP_WINDOW_PX / EDGE_SNAP_STEP_PX));
+  if (values.length < 2 * half + 3) return null;
+  const prefix = [0];
+  for (let i = 0; i < values.length; i++) prefix.push(prefix[i] + values[i]);
+  const drops = [];
+  let best = -Infinity;
+  let bestIndex = -1;
+  for (let k = half; k < values.length - half; k++) {
+    const inner = (prefix[k] - prefix[k - half]) / half;
+    const outer = (prefix[k + half + 1] - prefix[k + 1]) / half;
+    const drop = inner - outer;
+    drops[k] = drop;
+    if (drop > best) {
+      best = drop;
+      bestIndex = k;
+    }
+  }
+  if (bestIndex < 0 || best < EDGE_SNAP_MIN_DROP) return null;
+  let offset = 0;
+  const before = drops[bestIndex - 1];
+  const after = drops[bestIndex + 1];
+  if (before !== undefined && after !== undefined) {
+    const curvature = before - 2 * best + after;
+    if (curvature < 0) {
+      offset = clampValue(0.5 * (before - after) / curvature, -0.5, 0.5);
+    }
+  }
+  return sMin + (bestIndex + offset) * EDGE_SNAP_STEP_PX;
+}
+
+/** Algebraic least-squares circle through the kept points, or null. */
+function fitCircleToPoints(xs, ys, keep, originX, originY) {
+  let suu = 0, suv = 0, su1 = 0, svv = 0, sv1 = 0, s11 = 0;
+  let rhsU = 0, rhsV = 0, rhs1 = 0;
+  for (let i = 0; i < xs.length; i++) {
+    if (!keep[i]) continue;
+    const u = xs[i] - originX;
+    const v = ys[i] - originY;
+    const q = -(u * u + v * v);
+    suu += u * u;
+    suv += u * v;
+    su1 += u;
+    svv += v * v;
+    sv1 += v;
+    s11 += 1;
+    rhsU += u * q;
+    rhsV += v * q;
+    rhs1 += q;
+  }
+  if (s11 < 6) return null;
+  const fit = solve3x3(
+    [
+      [suu, suv, su1],
+      [suv, svv, sv1],
+      [su1, sv1, s11],
+    ],
+    [rhsU, rhsV, rhs1]
+  );
+  if (!fit) return null;
+  const centerU = -fit[0] / 2;
+  const centerV = -fit[1] / 2;
+  const radiusSq = centerU * centerU + centerV * centerV - fit[2];
+  if (!(radiusSq > 0)) return null;
+  return {
+    x: originX + centerU,
+    y: originY + centerV,
+    radius: Math.sqrt(radiusSq),
+  };
+}
+
+/**
+ * Circling2 helper. Finds the ball's edge around a roughly drawn circle and
+ * fits a circle to it, and scores the drawn circle by the share of its
+ * outline that lies on that edge. Coordinates are in the given image.
+ * Returns { drawnFit, snapped }, with snapped null when no clear ball edge
+ * backs a fit (low contrast, too few rays, or edge on only one side).
+ */
+function fitBallEdge(image, x, y, radius) {
+  const drawnTolerance = Math.max(
+    EDGE_ON_CIRCLE_PX,
+    EDGE_ON_CIRCLE_RATIO * radius
+  );
+  let cx = x;
+  let cy = y;
+  let r = radius;
+  let drawnFit = 0;
+  let snapped = null;
+  for (let pass = 0; pass < EDGE_SNAP_PASSES; pass++) {
+    const span = Math.max(
+      EDGE_SNAP_MIN_SPAN_PX,
+      (pass === 0 ? EDGE_SNAP_FIRST_SPAN_RATIO : EDGE_SNAP_REFINE_SPAN_RATIO) * r
+    );
+    const inside = meanRgbInRing(
+      image, cx, cy, 0, Math.max(1, EDGE_SNAP_INSIDE_RATIO * r)
+    );
+    const ringStart = r + span + 1;
+    const outside = meanRgbInRing(
+      image, cx, cy, ringStart, ringStart + Math.max(2, 0.5 * r)
+    );
+    if (!inside || !outside) return { drawnFit: drawnFit, snapped: null };
+    const contrast = Math.hypot(
+      inside[0] - outside[0],
+      inside[1] - outside[1],
+      inside[2] - outside[2]
+    );
+    if (contrast < EDGE_SNAP_MIN_CONTRAST) {
+      return { drawnFit: drawnFit, snapped: null };
+    }
+    // Scaled so the ball reads 1 and the water 0 along every ray.
+    const axis = [
+      (inside[0] - outside[0]) / (contrast * contrast),
+      (inside[1] - outside[1]) / (contrast * contrast),
+      (inside[2] - outside[2]) / (contrast * contrast),
+    ];
+
+    const xs = [];
+    const ys = [];
+    const angles = [];
+    let onDrawn = 0;
+    for (let k = 0; k < EDGE_SNAP_RAYS; k++) {
+      const angle = (2 * Math.PI * k) / EDGE_SNAP_RAYS;
+      const ux = Math.cos(angle);
+      const uy = Math.sin(angle);
+      const distance = edgeAlongRay(
+        image, cx, cy, ux, uy, Math.max(0.5, r - span), r + span, outside, axis
+      );
+      if (distance === null) continue;
+      if (pass === 0 && Math.abs(distance - radius) <= drawnTolerance) {
+        onDrawn++;
+      }
+      xs.push(cx + ux * distance);
+      ys.push(cy + uy * distance);
+      angles.push(angle);
+    }
+    if (pass === 0) drawnFit = onDrawn / EDGE_SNAP_RAYS;
+    if (xs.length < 6) return { drawnFit: drawnFit, snapped: null };
+
+    // Start from the current centre and the median edge distance, then refit
+    // on the points near each circle so foam, glare and a waterline drop out.
+    const distances = xs.map(function(px, i) {
+      return Math.hypot(px - cx, ys[i] - cy);
+    });
+    let circle = { x: cx, y: cy, radius: medianValue(distances) };
+    let keep = [];
+    for (let iteration = 0; iteration < 4; iteration++) {
+      const residuals = xs.map(function(px, i) {
+        return Math.abs(Math.hypot(px - circle.x, ys[i] - circle.y) - circle.radius);
+      });
+      const spread = 1.4826 * medianValue(residuals);
+      const threshold = Math.max(EDGE_SNAP_MIN_INLIER_PX, 3 * spread);
+      keep = residuals.map(function(residual) { return residual <= threshold; });
+      const next = fitCircleToPoints(xs, ys, keep, circle.x, circle.y);
+      if (!next) return { drawnFit: drawnFit, snapped: null };
+      circle = next;
+    }
+    const residuals = xs.map(function(px, i) {
+      return Math.abs(Math.hypot(px - circle.x, ys[i] - circle.y) - circle.radius);
+    });
+    const tolerance = Math.max(
+      EDGE_SNAP_MIN_INLIER_PX,
+      3 * 1.4826 * medianValue(residuals)
+    );
+    let inliers = 0;
+    const sectors = new Uint8Array(8);
+    for (let i = 0; i < residuals.length; i++) {
+      if (residuals[i] > tolerance) continue;
+      inliers++;
+      sectors[Math.min(7, Math.floor((angles[i] / (2 * Math.PI)) * 8))] = 1;
+    }
+    let sectorCount = 0;
+    for (let s = 0; s < 8; s++) sectorCount += sectors[s];
+    const support = inliers / EDGE_SNAP_RAYS;
+    if (
+      support < EDGE_SNAP_MIN_SUPPORT ||
+      sectorCount < EDGE_SNAP_MIN_SECTORS ||
+      !(circle.radius >= 1.5) ||
+      Math.hypot(circle.x - cx, circle.y - cy) > r
+    ) {
+      return { drawnFit: drawnFit, snapped: null };
+    }
+    cx = circle.x;
+    cy = circle.y;
+    r = circle.radius;
+    snapped = { x: cx, y: cy, radius: r, support: support };
+  }
+  return { drawnFit: drawnFit, snapped: snapped };
+}
+
 // ---- WATER STRIP PERIOD SIGNAL ----
 
 function clampValue(value, lo, hi) {
@@ -1329,6 +1611,30 @@ window.addEventListener('message', function(e) {
       }));
     }
 
+    if (msg.type === 'snapBallCircle') {
+      // Only the neighbourhood of the drawn circle is read off the canvas.
+      const reach = Math.ceil(3 * msg.radius + 8);
+      const x0 = Math.max(0, Math.floor(msg.x - reach));
+      const y0 = Math.max(0, Math.floor(msg.y - reach));
+      const x1 = Math.min(mainCanvas.width, Math.ceil(msg.x + reach));
+      const y1 = Math.min(mainCanvas.height, Math.ceil(msg.y + reach));
+      let fit = { drawnFit: 0, snapped: null };
+      if (x1 - x0 > 2 && y1 - y0 > 2 && msg.radius > 0) {
+        const image = mainCtx.getImageData(x0, y0, x1 - x0, y1 - y0);
+        fit = fitBallEdge(image, msg.x - x0, msg.y - y0, msg.radius);
+        if (fit.snapped) {
+          fit.snapped.x += x0;
+          fit.snapped.y += y0;
+        }
+      }
+      window.ReactNativeWebView.postMessage(JSON.stringify({
+        type: 'ballEdgeFit',
+        requestId: msg.requestId,
+        drawnFit: fit.drawnFit,
+        snapped: fit.snapped
+      }));
+    }
+
     if (msg.type === 'loadAndDetect') {
       const img = new Image();
       img.onload = function() {
@@ -1569,6 +1875,38 @@ export async function sampleColor(
     VISION_CONTROL_TIMEOUT_MS
   );
   return result.profile;
+}
+
+export type BallEdgeFit = {
+  /** Share of the drawn circle's outline lying on the ball's found edge, 0–1. */
+  drawnFit: number;
+  /**
+   * Circle fitted to the ball's edge, in the loaded image's pixels, with the
+   * share of rays backing it; null when no clear edge was found.
+   */
+  snapped: { x: number; y: number; radius: number; support: number } | null;
+};
+
+/**
+ * Finds the ball's edge around a roughly drawn circle on the loaded image
+ * (Circling2) and scores how well the drawn circle sits on it.
+ */
+export async function measureBallEdgeFit(
+  webview: RefObject<WebView | null>,
+  x: number,
+  y: number,
+  radius: number
+): Promise<BallEdgeFit> {
+  const result = await sendAndWait(
+    webview,
+    { type: "snapBallCircle", x, y, radius },
+    "ballEdgeFit",
+    VISION_CONTROL_TIMEOUT_MS
+  );
+  return {
+    drawnFit: Number.isFinite(result.drawnFit) ? result.drawnFit : 0,
+    snapped: result.snapped ?? null,
+  };
 }
 
 export async function detectBalls(

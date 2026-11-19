@@ -252,3 +252,45 @@ export function parseBallDiameterMeters(value: string): number | undefined {
   const diameter = Number(normalized);
   return Number.isFinite(diameter) && diameter > 0 ? diameter : undefined;
 }
+
+/** Edge-fit meter bands for the Circling2 circle, as shares of its outline. */
+export const BALL_EDGE_FIT_GOOD = 0.8;
+export const BALL_EDGE_FIT_FAIR = 0.5;
+
+export type BallEdgeFitLevel = "good" | "fair" | "poor";
+
+export function ballEdgeFitLevel(fraction: number): BallEdgeFitLevel {
+  if (!Number.isFinite(fraction)) return "poor";
+  if (fraction >= BALL_EDGE_FIT_GOOD) return "good";
+  if (fraction >= BALL_EDGE_FIT_FAIR) return "fair";
+  return "poor";
+}
+
+/** Share of the editor's shorter side a snapped ball is zoomed to fill. */
+export const BALL_FILL_VIEWPORT_FRACTION = 0.5;
+
+/**
+ * Whole-step editor zoom at which a ball of this radius fills about
+ * BALL_FILL_VIEWPORT_FRACTION of the viewport, so a far ball is large enough
+ * on screen to check its outline against.
+ */
+export function ballFillZoom(
+  radius: number,
+  imageWidth: number,
+  imageHeight: number,
+  viewportWidth: number,
+  viewportHeight: number
+): number {
+  if (!(radius > 0)) return MIN_BALL_CIRCLE_ZOOM;
+  const fittedScale = Math.min(
+    Math.max(1, viewportWidth) / Math.max(1, imageWidth),
+    Math.max(1, viewportHeight) / Math.max(1, imageHeight)
+  );
+  const target =
+    (BALL_FILL_VIEWPORT_FRACTION *
+      Math.min(Math.max(1, viewportWidth), Math.max(1, viewportHeight))) /
+    (2 * radius * fittedScale);
+  return clampBallCircleZoom(
+    Math.max(MIN_BALL_CIRCLE_ZOOM, Math.floor(target / BALL_CIRCLE_ZOOM_STEP) * BALL_CIRCLE_ZOOM_STEP)
+  );
+}

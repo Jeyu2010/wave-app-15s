@@ -73,7 +73,7 @@
     "nav_title": "Marquer la balle",
     "back": "← Retour",
     "title": "Marquez la balle",
-    "subtitle": "Ajustez le cercle bleu sur la balle dans l'image de référence de cette section. Zoomez jusqu'à 10× et faites glisser la photo pour la déplacer. Utilisez les flèches et −/+ pour les réglages fins.",
+    "subtitle": "Ajustez le cercle bleu sur la balle dans l'image de référence de cette section, puis touchez Caler sur le bord pour l'aligner sur le contour de la balle. Zoomez jusqu'à 10× et faites glisser la photo pour la déplacer. Utilisez les flèches et −/+ pour les réglages fins.",
     "error_load": "Impossible de charger l'image de référence de cette section.",
     "loading": "Chargement de l’image",
     "frame_time": "Image à {{seconds}} s",
@@ -81,7 +81,16 @@
     "section_progress": "Section {{current}} sur {{total}}",
     "previous_section": "Section précédente",
     "next_section": "Enregistrer et continuer",
-    "error_profile": "Impossible de lire les couleurs de la balle sur cette image."
+    "error_profile": "Impossible de lire les couleurs de la balle sur cette image.",
+    "snap_edge": "Caler sur le bord",
+    "edge_fit_label": "Ajustement au bord",
+    "edge_fit_value": "{{percent}} %",
+    "edge_fit_good": "Le cercle est sur le bord de la balle.",
+    "edge_fit_fair": "Presque. Touchez Caler sur le bord ou ajustez le cercle.",
+    "edge_fit_poor": "Le cercle n'est pas encore sur le bord de la balle. Touchez Caler sur le bord ou ajustez le cercle.",
+    "edge_fit_none": "Aucun bord net trouvé. Placez le cercle sur la balle, ou ajustez-le à la main si une vague la couvre en partie.",
+    "edge_fit_checking": "Vérification du bord…",
+    "snapped_accessibility": "Bord de la balle trouvé par l'app"
   },
   "manual": {
     "title": "Vague → Profondeur",

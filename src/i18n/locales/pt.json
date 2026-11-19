@@ -73,7 +73,7 @@
     "nav_title": "Marcar bola",
     "back": "← Voltar",
     "title": "Marque a bola",
-    "subtitle": "Ajuste o círculo azul à bola no quadro de referência desta seção. Amplie até 10× e arraste a foto para deslocar. Use as setas e −/+ para ajustes finos.",
+    "subtitle": "Ajuste o círculo azul à bola no quadro de referência desta seção e toque em Ajustar à borda para fixá-lo no contorno da bola. Amplie até 10× e arraste a foto para deslocar. Use as setas e −/+ para ajustes finos.",
     "error_load": "Não foi possível carregar o quadro de referência desta seção.",
     "loading": "Carregando quadro",
     "frame_time": "Quadro em {{seconds}} s",
@@ -81,7 +81,16 @@
     "section_progress": "Seção {{current}} de {{total}}",
     "previous_section": "Seção anterior",
     "next_section": "Salvar e continuar",
-    "error_profile": "Não foi possível ler as cores da bola neste quadro."
+    "error_profile": "Não foi possível ler as cores da bola neste quadro.",
+    "snap_edge": "Ajustar à borda",
+    "edge_fit_label": "Ajuste à borda",
+    "edge_fit_value": "{{percent}}%",
+    "edge_fit_good": "O círculo está na borda da bola.",
+    "edge_fit_fair": "Quase lá. Toque em Ajustar à borda ou ajuste o círculo.",
+    "edge_fit_poor": "O círculo ainda não está na borda da bola. Toque em Ajustar à borda ou ajuste o círculo.",
+    "edge_fit_none": "Nenhuma borda nítida encontrada. Coloque o círculo sobre a bola ou ajuste-o à mão se uma onda cobrir parte dela.",
+    "edge_fit_checking": "Verificando a borda…",
+    "snapped_accessibility": "Borda da bola encontrada pelo app"
   },
   "manual": {
     "title": "Onda → Profundidade",

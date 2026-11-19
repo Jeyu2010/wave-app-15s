@@ -73,7 +73,7 @@
     "nav_title": "标记浮球",
     "back": "← 返回",
     "title": "标记浮球",
-    "subtitle": "在本区段的基准帧上将蓝圈对准小球。最大可放大 10 倍，拖动图片可平移。使用箭头和 −/+ 进行微调。",
+    "subtitle": "在本区段的基准帧上将蓝圈对准小球，然后点按“贴合边缘”将其锁定到小球轮廓上。最大可放大 10 倍，拖动图片可平移。使用箭头和 −/+ 进行微调。",
     "error_load": "无法加载本区段的基准帧。",
     "loading": "正在加载画面",
     "frame_time": "{{seconds}} 秒画面",
@@ -81,7 +81,16 @@
     "section_progress": "第 {{current}} / {{total}} 区段",
     "previous_section": "上一区段",
     "next_section": "保存并继续",
-    "error_profile": "无法从该帧读取小球颜色。"
+    "error_profile": "无法从该帧读取小球颜色。",
+    "snap_edge": "贴合边缘",
+    "edge_fit_label": "边缘贴合度",
+    "edge_fit_value": "{{percent}}%",
+    "edge_fit_good": "圆圈已贴合小球边缘。",
+    "edge_fit_fair": "差一点。点按“贴合边缘”，或调整圆圈。",
+    "edge_fit_poor": "圆圈尚未贴合小球边缘。点按“贴合边缘”，或调整圆圈。",
+    "edge_fit_none": "未找到清晰的小球边缘。请把圆圈放到小球上；如果波浪遮住了一部分，请手动对准。",
+    "edge_fit_checking": "正在检查边缘…",
+    "snapped_accessibility": "应用找到的小球边缘"
   },
   "manual": {
     "title": "波浪 → 水深",

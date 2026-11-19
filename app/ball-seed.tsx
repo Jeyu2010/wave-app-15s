@@ -22,7 +22,9 @@ import {
   VISION_ENGINE_HTML,
   handleVisionMessage,
   loadImage,
+  measureBallEdgeFit,
   sampleColor,
+  type BallEdgeFit,
 } from "../lib/visionEngine";
 import {
   buildCircling2Selection,
@@ -37,6 +39,8 @@ import {
   MAX_BALL_DIAMETER_PX,
   MIN_BALL_CIRCLE_ZOOM,
   ballCircleViewportTransform,
+  ballEdgeFitLevel,
+  ballFillZoom,
   clampBallCircle,
   createInitialBallCircle,
   moveBallCircle,
@@ -47,6 +51,29 @@ import {
 } from "../lib/ballRegistration";
 import type { BallCircleSelection } from "../lib/ballRegistration";
 import { BallSizeSlider } from "../components/ball-size-slider";
+import { fmtInt } from "../src/i18n/format";
+
+// Wait this long after the circle stops changing before re-reading its edge.
+const EDGE_FIT_DEBOUNCE_MS = 200;
+// Circles closer than this, in image pixels, count as the same circle.
+const SAME_CIRCLE_PX = 0.1;
+
+const EDGE_FIT_COLORS = {
+  good: "#4caf50",
+  fair: "#ffb300",
+  poor: "#e24b4a",
+} as const;
+
+function sameCircle(
+  a: { x: number; y: number; radius: number },
+  b: { x: number; y: number; radius: number }
+): boolean {
+  return (
+    Math.abs(a.x - b.x) < SAME_CIRCLE_PX &&
+    Math.abs(a.y - b.y) < SAME_CIRCLE_PX &&
+    Math.abs(a.radius - b.radius) < SAME_CIRCLE_PX
+  );
+}
 
 export default function BallSeedScreen() {
   const router = useRouter();
@@ -101,6 +128,12 @@ export default function BallSeedScreen() {
   const [engineReady, setEngineReady] = useState(false);
   const [imageLoaded, setImageLoaded] = useState(false);
   const [profiling, setProfiling] = useState(false);
+  // The edge read for the circle it was measured on, so a reply that arrives
+  // after the circle moved is shown as stale rather than as the current fit.
+  const [edgeFit, setEdgeFit] = useState<{
+    circle: BallCircleSelection;
+    fit: BallEdgeFit;
+  } | null>(null);
   const [selections, setSelections] = useState<Circling2Selection[]>([]);
   const selectionsRef = useRef<Circling2Selection[]>([]);
   useEffect(() => {
@@ -213,6 +246,7 @@ export default function BallSeedScreen() {
     let cancelled = false;
     setFrame(null);
     setCircleSelection(null);
+    setEdgeFit(null);
     setZoomLevel(MIN_BALL_CIRCLE_ZOOM);
     setZoomFocus({ x: 0, y: 0 });
     setError(null);
@@ -305,6 +339,53 @@ export default function BallSeedScreen() {
     };
   }, [engineReady, frame, t]);
 
+  // Re-reads the ball's edge around the circle once it stops changing. Feeds
+  // both the fit meter and the suggested snapped circle.
+  useEffect(() => {
+    if (!imageLoaded || !circleSelection) return;
+    if (circleSelection.radius < 3) return;
+    let cancelled = false;
+    const circle = circleSelection;
+    const timer = setTimeout(() => {
+      measureBallEdgeFit(webviewRef, circle.x, circle.y, circle.radius)
+        .then((fit) => {
+          if (!cancelled) setEdgeFit({ circle, fit });
+        })
+        .catch(() => {
+          if (!cancelled) setEdgeFit(null);
+        });
+    }, EDGE_FIT_DEBOUNCE_MS);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [circleSelection, imageLoaded]);
+
+  /**
+   * Moves the circle onto the edge the app found and zooms in until the ball
+   * fills about half the viewer, so the person can check the outline.
+   */
+  function snapToEdge() {
+    const snapped = edgeFit?.fit.snapped;
+    if (!frame || !snapped) return;
+    setCircleSelection(
+      clampBallCircle(
+        { x: snapped.x, y: snapped.y, radius: snapped.radius },
+        frame.width,
+        frame.height
+      )
+    );
+    const fillZoom = ballFillZoom(
+      snapped.radius,
+      frame.width,
+      frame.height,
+      frameCanvasWidth,
+      frameCanvasHeight
+    );
+    setZoomFocus({ x: snapped.x, y: snapped.y });
+    if (fillZoom > zoomLevel) setZoomLevel(fillZoom);
+  }
+
   function handleFrameTap(locationX: number, locationY: number) {
     if (!frame) return;
     const point = viewportPointToImagePoint(
@@ -384,6 +465,22 @@ export default function BallSeedScreen() {
   const validSeedCircle = circleSelection !== null && seedRadius >= 3;
   const canSubmit =
     validSeedCircle && imageLoaded && !profiling && anchor !== undefined;
+
+  const edgeFitCurrent =
+    edgeFit !== null &&
+    circleSelection !== null &&
+    sameCircle(edgeFit.circle, circleSelection);
+  const snappedCircle = edgeFit?.fit.snapped ?? null;
+  const canSnap =
+    snappedCircle !== null &&
+    circleSelection !== null &&
+    !sameCircle(snappedCircle, circleSelection);
+  const edgeFitLevel = edgeFit ? ballEdgeFitLevel(edgeFit.fit.drawnFit) : "poor";
+  const edgeFitMessage = !edgeFit
+    ? t("ballSeed.edge_fit_checking")
+    : !snappedCircle && edgeFitLevel !== "good"
+      ? t("ballSeed.edge_fit_none")
+      : t(`ballSeed.edge_fit_${edgeFitLevel}`);
 
   function startProcessing(allSelections: Circling2Selection[]) {
     handedOffRef.current = true;
@@ -617,6 +714,81 @@ export default function BallSeedScreen() {
                     {...circlePanResponder.panHandlers}
                   />
                 )}
+                {snappedCircle && canSnap && (
+                  <View
+                    pointerEvents="none"
+                    accessibilityLabel={t("ballSeed.snapped_accessibility")}
+                    style={[
+                      styles.snappedCircle,
+                      {
+                        width: snappedCircle.radius * 2 * displayScale,
+                        height: snappedCircle.radius * 2 * displayScale,
+                        borderRadius: snappedCircle.radius * displayScale,
+                        left:
+                          viewportTransform.left +
+                          (snappedCircle.x - snappedCircle.radius) *
+                            displayScale,
+                        top:
+                          viewportTransform.top +
+                          (snappedCircle.y - snappedCircle.radius) *
+                            displayScale,
+                      },
+                    ]}
+                  />
+                )}
+              </Pressable>
+            </View>
+
+            <View
+              style={[
+                styles.edgeFitPanel,
+                !edgeFitCurrent && styles.edgeFitStale,
+              ]}
+            >
+              <View style={styles.edgeFitHeader}>
+                <Text style={styles.edgeFitLabel}>
+                  {t("ballSeed.edge_fit_label")}
+                </Text>
+                <Text
+                  style={[
+                    styles.edgeFitValue,
+                    { color: EDGE_FIT_COLORS[edgeFitLevel] },
+                  ]}
+                >
+                  {edgeFit
+                    ? t("ballSeed.edge_fit_value", {
+                        percent: fmtInt(edgeFit.fit.drawnFit * 100),
+                      })
+                    : "–"}
+                </Text>
+              </View>
+              <View style={styles.edgeFitTrack}>
+                <View
+                  style={[
+                    styles.edgeFitFill,
+                    {
+                      width: `${Math.round(
+                        Math.max(0, Math.min(1, edgeFit?.fit.drawnFit ?? 0)) *
+                          100
+                      )}%`,
+                      backgroundColor: EDGE_FIT_COLORS[edgeFitLevel],
+                    },
+                  ]}
+                />
+              </View>
+              <Text style={styles.edgeFitHint}>{edgeFitMessage}</Text>
+              <Pressable
+                accessibilityRole="button"
+                onPress={snapToEdge}
+                disabled={!canSnap || profiling}
+                style={[
+                  styles.snapBtn,
+                  (!canSnap || profiling) && styles.snapBtnDisabled,
+                ]}
+              >
+                <Text style={styles.snapBtnText}>
+                  {t("ballSeed.snap_edge")}
+                </Text>
               </Pressable>
             </View>
 
@@ -896,6 +1068,73 @@ const styles = StyleSheet.create({
     backgroundColor: "rgba(79, 195, 247, 0.12)",
     alignItems: "center",
     justifyContent: "center",
+  },
+  snappedCircle: {
+    position: "absolute",
+    borderWidth: 2,
+    borderStyle: "dashed",
+    borderColor: "#ffd54f",
+  },
+  edgeFitPanel: {
+    marginTop: 10,
+    marginHorizontal: 16,
+    padding: 12,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "#1e2d42",
+    backgroundColor: "#0f1926",
+  },
+  edgeFitStale: {
+    opacity: 0.6,
+  },
+  edgeFitHeader: {
+    flexDirection: "row",
+    alignItems: "baseline",
+    justifyContent: "space-between",
+  },
+  edgeFitLabel: {
+    color: "#9eb1c8",
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  edgeFitValue: {
+    fontSize: 16,
+    fontWeight: "800",
+    fontVariant: ["tabular-nums"],
+  },
+  edgeFitTrack: {
+    height: 8,
+    marginTop: 8,
+    borderRadius: 4,
+    overflow: "hidden",
+    backgroundColor: "#1e2d42",
+  },
+  edgeFitFill: {
+    height: 8,
+    borderRadius: 4,
+  },
+  edgeFitHint: {
+    color: "#c8d6e5",
+    fontSize: 13,
+    lineHeight: 18,
+    marginTop: 8,
+  },
+  snapBtn: {
+    marginTop: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: "#ffd54f",
+    backgroundColor: "#1d1a0e",
+    paddingVertical: 11,
+    alignItems: "center",
+  },
+  snapBtnDisabled: {
+    opacity: 0.35,
+  },
+  snapBtnText: {
+    color: "#ffd54f",
+    fontSize: 15,
+    fontWeight: "700",
   },
   moveControls: {
     marginTop: 10,
