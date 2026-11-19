@@ -33,14 +33,14 @@ function partition(durationMs: number) {
 
 describe("frame accounting", () => {
   test("every extracted frame is either analysed or a gap frame", () => {
-    for (const durationMs of [30_000, 60_000, 90_000, 120_000, 150_000]) {
+    for (const durationMs of [60_000, 120_000, 180_000, 240_000]) {
       const { extracted, analysed, gap } = partition(durationMs);
       expect(analysed + gap).toBe(extracted);
     }
   });
 
   test("gap frames are the five-second anchor periods, nothing more", () => {
-    for (const durationMs of [30_000, 60_000, 90_000, 120_000, 150_000]) {
+    for (const durationMs of [60_000, 120_000, 180_000, 240_000]) {
       const sections = completeSegmentCount(durationMs);
       const { analysed, gap } = partition(durationMs);
       // This is the "600 extracted, 100 missing" the field reports: one
@@ -50,10 +50,10 @@ describe("frame accounting", () => {
     }
   });
 
-  test("the reported 600/100 split is exactly one section", () => {
-    expect(partition(30_000)).toEqual({
-      extracted: 600,
-      analysed: 500,
+  test("one complete section is 1100 analysed frames plus a 100-frame gap", () => {
+    expect(partition(60_000)).toEqual({
+      extracted: 1200,
+      analysed: 1100,
       gap: 100,
     });
   });

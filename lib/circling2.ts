@@ -12,7 +12,7 @@ export type Circling2Anchor = {
 
 /**
  * The anchor frames to show after recording: one per complete analysis
- * section. A section whose 25-second window was cut short is never offered,
+ * section. A section whose 55-second window was cut short is never offered,
  * so the user is never asked to circle a frame that cannot be measured.
  */
 export function circling2AnchorPlan(

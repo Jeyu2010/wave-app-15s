@@ -32,51 +32,59 @@ import {
 } from "../lib/visionRequestBroker";
 import {
   estimateDiagnosticPeriodCandidates,
-  estimateDominantPeriods,
-  fitSineAtFrequency,
-  medianSmoothSamplesByTime,
   assessTemporalCoverage,
+  medianNumber,
 } from "../lib/signalAnalysis";
 import {
   CameraCaptureMetadata,
 } from "../lib/cameraZoom";
 import { DEFAULT_FOCAL_LENGTH_PX, getFocalLengthPx } from "../lib/distanceCalc";
-import { reconstructBallWorldPosition } from "../lib/ballGeometry";
-import { dropRapidOutliers } from "../lib/sampleOutliers";
-import {
-  metresPerPixel,
-  opticalDepthM,
-  pixelAmplitudeToMetres,
-  verticalImageSignal,
-} from "../lib/verticalAmplitude";
 import {
   cameraIntrinsicsAt,
   parseCaptureSidecar,
   synchronizedOrientationAt,
+  type CameraIntrinsics,
 } from "../lib/captureCalibration";
-import { filterCleanStationaryFrames } from "../lib/trackingQuality";
 import {
   combinePeriodEstimates,
   MIN_COMPLETE_WAVE_CYCLES,
   PERIOD_AGREEMENT_TOLERANCE,
   type PeriodConsensus,
-  type PeriodEstimate,
   type WaterCellPeriodFit,
 } from "../lib/periodConsensus";
+import {
+  correctReferenceAmplitudeForSurge,
+  correctSectionAmplitudeForSurge,
+} from "../lib/verticalAmplitude";
+import {
+  buildSectionScale,
+  estimateBallPeriodComponents,
+  measureSectionAmplitude,
+  MIN_FIT_SAMPLES,
+  prepareSectionFrames,
+  RELAXED_MIN_TRACKING_COVERAGE,
+  sectionAveragedPlacement,
+  sectionPeriodEstimates,
+  waterCellPeriodFits,
+  waveSamples,
+  MEASURE_MAX_PERIOD_SEC,
+  MEASURE_MIN_PERIOD_SEC,
+  WAVE_PERIOD_STEP_SEC,
+  type AnalysisFrame,
+  type SectionScale,
+  type TrackedFrame,
+  type WaterStripSample,
+} from "../lib/sectionAnalysis";
 import { Z_S } from "../constants/physics";
 import {
   ANALYSIS_FRAME_INTERVAL_MS,
   ANALYSIS_FRAME_RATE,
   ANALYSIS_SECTION_SEC,
-  DIAMETER_MEDIAN_WINDOW_SEC,
   MAX_ANALYSIS_FRAMES,
-  MIN_SEGMENT_TRACKING_COVERAGE,
-  WATER_STRIP_MIN_DURATION_SEC,
   analysisFrameLimitForRecording,
   completeSegmentCount,
   measurementScheduleAt,
   measurementTimeBounds,
-  samplesForDuration,
 } from "../constants/measurement";
 import {
   closeTimestampedVideoReader,
@@ -114,24 +122,9 @@ const FRAME_INTERVAL_MS = ANALYSIS_FRAME_INTERVAL_MS;
 const MAX_FRAMES = MAX_ANALYSIS_FRAMES;
 const FPS = ANALYSIS_FRAME_RATE;
 const SEGMENT_SEC = ANALYSIS_SECTION_SEC;
-// What the period sweep searches, so a fast motion is reported truthfully.
-const MEASURE_MIN_PERIOD_SEC = 1.5;
-const MEASURE_MAX_PERIOD_SEC = 15;
-// What counts as a usable wave. Anything measured outside this is shown but
-// left out of the depth calculation.
-const WAVE_MIN_PERIOD_SEC = 3;
-const WAVE_MAX_PERIOD_SEC = 10;
-const WAVE_PERIOD_STEP_SEC = 0.1;
 const RELAXED_MIN_BALL_DIAMETER_PX = 2;
 const MAX_REASONABLE_BALL_DIAMETER_FRAME_RATIO = 0.35;
 const RELAXED_MIN_TRACKING_CONFIDENCE = 0.05;
-const RELAXED_MIN_TRACKING_COVERAGE = 0.08;
-const MIN_FIT_SAMPLES = 6;
-const RELAXED_SEGMENT_CYCLE_FRACTION = 0.5;
-const WATER_STRIP_MIN_SAMPLES = samplesForDuration(
-  WATER_STRIP_MIN_DURATION_SEC,
-  FPS
-);
 const THUMBNAIL_EXTRACTION_TIMEOUT_MS = 15000;
 const VISION_RELOAD_TIMEOUT_MS = 10000;
 const MAX_VISION_RECOVERY_ATTEMPTS = 2;
@@ -147,35 +140,7 @@ type BallInfo = {
 };
 
 type TrackingData = {
-  frames: {
-    frameIndex: number;
-    timeSec: number;
-    x: number;
-    y: number;
-    pixelDiameter: number;
-    confidence: number;
-    localizationUncertaintyPx?: number;
-    radiusUncertaintyPx?: number;
-    circularity?: number;
-    circleResidualPx?: number;
-  }[];
-};
-
-type WaterStripSample = {
-  frameIndex: number;
-  timeSec: number;
-  regionId: string;
-  brightness: number;
-  contrast: number;
-  saturation: number;
-  hueShift: number;
-  rn: number;
-  gn: number;
-  bn: number;
-  usableFraction: number;
-  baselineLuminance?: number;
-  chromaDistance?: number;
-  chromaStable?: boolean;
+  frames: TrackedFrame[];
 };
 
 type ProcessingActivityStage =
@@ -1161,6 +1126,8 @@ export default function ProcessingScreen() {
                         result.detection.radiusUncertaintyPx,
                       circularity: result.detection.circularity,
                       circleResidualPx: result.detection.circleResidualPx,
+                      visibleFraction: result.detection.visibleFraction,
+                      partlyHidden: result.detection.partlyHidden,
                     });
                   }
                 }
@@ -1592,12 +1559,6 @@ export default function ProcessingScreen() {
       }
       const postFilterFrames = tracking.frames.length;
 
-      const median = (xs: number[]): number => {
-        const s = [...xs].sort((a, b) => a - b);
-        return s.length % 2 === 1
-          ? s[(s.length - 1) / 2]
-          : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
-      };
       const inferredDurationMs =
         isFinite(analyzedVideoDurationMs) && analyzedVideoDurationMs > 0
           ? analyzedVideoDurationMs
@@ -1615,93 +1576,35 @@ export default function ProcessingScreen() {
         sectionSeeds.length
       );
 
-      type AnalysisFrame = TrackingData["frames"][number] & {
-        verticalM: number;
-        horizontalDistanceM: number;
-        qPx: number;
-        lateralM: number;
-        relativeRangeUncertainty: number;
-        yWave: number;
-        smoothedPixD: number;
-      };
       const framesByMeasurement: AnalysisFrame[][] = [];
-      /**
-       * One fixed scale per section, taken from that section's Circling2
-       * anchor. PXD2 and P2 never change inside a section, so neither do the
-       * range and the metres-per-pixel used to convert its amplitude.
-       */
-      type SectionScale = {
-        rollRad: number;
-        pitchDownRad: number;
-        rangeM: number;
-        metresPerPixelAtBall: number;
-        anchorDiameterPx: number;
-      };
+      // Built from the anchor circle alone. It places frames in the world for
+      // the movement checks; amplitude and range use the section-averaged
+      // scale built once the wave period is known.
       const sectionScales: (SectionScale | undefined)[] = [];
+      const sectionScaleInputs: (
+        | Parameters<typeof buildSectionScale>[0]
+        | undefined
+      )[] = [];
       /** Samples dropped as rapid movement, per section, for reporting. */
       const rapidOutliersBySection: number[] = [];
-
-      const buildSectionScale = (
-        sectionIndex: number,
-        orientation: Orientation
-      ): SectionScale | undefined => {
-        const selection = selectionForSection(sectionSeeds, sectionIndex);
-        if (!selection || imageWidth <= 0 || imageHeight <= 0) return undefined;
-        const placement = scaleSelectionToFrame(
-          selection,
-          imageWidth,
-          imageHeight
-        );
-        if (!(placement.pixelDiameter > 0)) return undefined;
-        const anchorIntrinsics = cameraIntrinsicsAt(
+      const intrinsicsAt = (timeSec: number): CameraIntrinsics => {
+        const intrinsics = cameraIntrinsicsAt(
           captureSidecar.calibration,
-          selection.anchorTimeSec,
+          timeSec,
           imageWidth,
           imageHeight
         );
-        const sectionFocalX = anchorIntrinsics?.fx ?? focalPx;
-        const sectionFocalY = anchorIntrinsics?.fy ?? focalYPx;
-        const sectionCx = anchorIntrinsics?.cx ?? cx;
-        const sectionCy = anchorIntrinsics?.cy ?? cy;
-        try {
-          // Sphere/angular-size geometry on the fixed PXD2 (step 12).
-          const world = reconstructBallWorldPosition({
-            xPx: placement.x,
-            yPx: placement.y,
-            pixelDiameter: placement.pixelDiameter,
-            focalPx: sectionFocalX,
-            focalYPx: sectionFocalY,
-            principalX: sectionCx,
-            principalY: sectionCy,
-            physicalDiameterM: ball.diameter,
-            rollRad: orientation.roll,
-            pitchDownRad: orientation.pitchDown,
-          });
-          const focalGeometricPx = Math.sqrt(sectionFocalX * sectionFocalY);
-          const depthM = opticalDepthM(
-            world.rangeM,
-            placement.x,
-            placement.y,
-            sectionCx,
-            sectionCy,
-            sectionFocalX,
-            sectionFocalY
-          );
-          return {
-            rollRad: orientation.roll,
-            pitchDownRad: orientation.pitchDown,
-            rangeM: world.rangeM,
-            metresPerPixelAtBall: metresPerPixel(depthM, focalGeometricPx),
-            anchorDiameterPx: placement.pixelDiameter,
-          };
-        } catch {
-          return undefined;
-        }
+        return {
+          fx: intrinsics?.fx ?? focalPx,
+          fy: intrinsics?.fy ?? focalYPx,
+          cx: intrinsics?.cx ?? cx,
+          cy: intrinsics?.cy ?? cy,
+        };
       };
 
       // Keep tracking continuously during the five-second move so the ball can
       // be reacquired at its new position. Every analysis operation is run
-      // independently inside a 30-second measurement window, preventing the
+      // independently inside its own measurement window, preventing the
       // pull itself (and its position jump) from entering the wave signal.
       for (let s = 0; s < numSegments; s++) {
         const { startSec, endSec } = measurementTimeBounds(s);
@@ -1714,128 +1617,34 @@ export default function ProcessingScreen() {
         const sectionOrientation = avgOrientationOverTimes(
           windowFrames.map((frame) => frame.timeSec)
         );
-        sectionScales[s] = buildSectionScale(s, sectionOrientation);
-
-        const worldFrames = windowFrames.flatMap((frame) => {
-          try {
-            const orientation = orientationAt(frame.timeSec);
-            const frameIntrinsics = cameraIntrinsicsAt(
-              captureSidecar.calibration,
-              frame.timeSec,
-              imageWidth,
-              imageHeight
-            );
-            const world = reconstructBallWorldPosition({
-              xPx: frame.x,
-              yPx: frame.y,
-              pixelDiameter: frame.pixelDiameter,
-              focalPx: frameIntrinsics?.fx ?? focalPx,
-              focalYPx: frameIntrinsics?.fy ?? focalYPx,
-              principalX: frameIntrinsics?.cx ?? cx,
-              principalY: frameIntrinsics?.cy ?? cy,
-              physicalDiameterM: ball.diameter,
-              rollRad: orientation.roll,
-              pitchDownRad: orientation.pitchDown,
-              radiusUncertaintyPx: frame.radiusUncertaintyPx,
-            });
-            return [{
-              ...frame,
-              // Image motion projected onto real vertical, in pixels. This is
-              // q(t); the world position below is kept only so the stationary
-              // and splash filters can go on working in metres.
-              qPx: verticalImageSignal(
-                frame.x,
-                frame.y,
-                sectionOrientation.roll
-              ),
-              verticalM: world.verticalDownM,
-              horizontalDistanceM: world.horizontalDistanceM,
-              lateralM: world.lateralM,
-              relativeRangeUncertainty: world.relativeRangeUncertainty,
-            }];
-          } catch {
-            return [];
-          }
-        });
-
-        const cleanResult = filterCleanStationaryFrames(worldFrames);
-        let cleanFrames = cleanResult.frames;
-        if (
-          cleanFrames.length < MIN_FIT_SAMPLES &&
-          worldFrames.length >= MIN_FIT_SAMPLES
-        ) {
-          cleanFrames = worldFrames.filter(
-            (frame) => frame.relativeRangeUncertainty <= 0.5
+        const selection = selectionForSection(sectionSeeds, s);
+        if (selection && imageWidth > 0 && imageHeight > 0) {
+          const placement = scaleSelectionToFrame(
+            selection,
+            imageWidth,
+            imageHeight
           );
-          if (cleanFrames.length < MIN_FIT_SAMPLES) {
-            cleanFrames = worldFrames;
-          }
-        }
-        if (cleanFrames.length === 0) {
-          framesByMeasurement.push([]);
-          continue;
+          sectionScaleInputs[s] = {
+            x: placement.x,
+            y: placement.y,
+            pixelDiameter: placement.pixelDiameter,
+            intrinsics: intrinsicsAt(selection.anchorTimeSec),
+            physicalDiameterM: ball.diameter,
+            orientation: sectionOrientation,
+          };
+          sectionScales[s] = buildSectionScale(sectionScaleInputs[s]!);
         }
 
-        // The vertical image signal goes to the fit as measured. Only samples
-        // that jumped away from their neighbours are dropped; nothing is
-        // smoothed, so the fitted amplitude and period are the real ones.
-        const rawWave = cleanFrames.map((frame) => ({
-          frameIndex: frame.frameIndex,
-          timeSec: frame.timeSec,
-          y: frame.qPx,
-        }));
-        const waveRejection = dropRapidOutliers(rawWave, FPS);
-        const waveSamples = waveRejection.samples;
-        rapidOutliersBySection[s] = waveRejection.rejected;
-        const smoothedDiameter = medianSmoothSamplesByTime(
-          cleanFrames.map((frame) => ({
-            frameIndex: frame.frameIndex,
-            timeSec: frame.timeSec,
-            y: frame.pixelDiameter,
-          })),
-          FPS,
-          DIAMETER_MEDIAN_WINDOW_SEC / 2
-        );
-
-        // Outlier rejection removes samples, so the wave signal no longer
-        // lines up with cleanFrames by position. Join on frame index and drop
-        // the frames whose sample was rejected.
-        const waveByFrame = new Map<number, number>(
-          waveSamples.map((sample) => [sample.frameIndex, sample.y])
-        );
-        const analyzedFrames = cleanFrames.flatMap((frame, idx) => {
-          const y = waveByFrame.get(frame.frameIndex);
-          return y === undefined
-            ? []
-            : [
-                {
-                  ...frame,
-                  yWave: y,
-                  smoothedPixD: smoothedDiameter[idx].y,
-                },
-              ];
+        const prepared = prepareSectionFrames(windowFrames, {
+          sectionRollRad: sectionOrientation.roll,
+          sectionDiameterPx: sectionScales[s]?.diameterPx,
+          orientationAt,
+          intrinsicsAt,
+          physicalDiameterM: ball.diameter,
+          fps: FPS,
         });
-        const diameterCenter = median(
-          analyzedFrames.map((frame) => frame.smoothedPixD)
-        );
-        const diameterMad = median(
-          analyzedFrames.map((frame) =>
-            Math.abs(frame.smoothedPixD - diameterCenter)
-          )
-        );
-        const diameterCut = Math.max(0.5, 1.4826 * 2.5 * diameterMad);
-        const diameterFilteredFrames = analyzedFrames.filter(
-          (frame) =>
-            Math.abs(frame.smoothedPixD - diameterCenter) <= diameterCut
-        );
-        if (
-          diameterFilteredFrames.length < MIN_FIT_SAMPLES &&
-          analyzedFrames.length >= MIN_FIT_SAMPLES
-        ) {
-          framesByMeasurement.push(analyzedFrames);
-        } else {
-          framesByMeasurement.push(diameterFilteredFrames);
-        }
+        framesByMeasurement.push(prepared.frames);
+        rapidOutliersBySection[s] = prepared.rapidOutliers;
       }
 
       // The designated first hold is always the reference. A partial clean
@@ -1851,12 +1660,6 @@ export default function ProcessingScreen() {
         FPS
       );
       if (
-        periodFrames.length < WATER_STRIP_MIN_SAMPLES ||
-        referenceTemporalCoverage.durationSec < WAVE_MIN_PERIOD_SEC * 2 ||
-        referenceTemporalCoverage.coverage < MIN_SEGMENT_TRACKING_COVERAGE
-      ) {
-      }
-      if (
         periodFrames.length < MIN_FIT_SAMPLES ||
         referenceTemporalCoverage.coverage < RELAXED_MIN_TRACKING_COVERAGE
       ) {
@@ -1871,177 +1674,15 @@ export default function ProcessingScreen() {
         });
         return;
       }
-      const referenceDiameterPx = median(
+      const referenceDiameterPx = medianNumber(
         periodFrames.map((frame) => frame.smoothedPixD)
       );
-      const spectrumSamples = periodFrames.map((frame) => ({
-        frameIndex: frame.frameIndex,
-        timeSec: frame.timeSec,
-        y: frame.yWave,
-      }));
-      /** Strongest in-band component, else the strongest measured one. */
-      const usableWaveComponent = <T extends { period: number }>(
-        components: T[]
-      ): T | undefined =>
-        components.find(
-          (component) =>
-            component.period >= WAVE_MIN_PERIOD_SEC &&
-            component.period <= WAVE_MAX_PERIOD_SEC
-        ) ?? components[0];
-
-      let spectralComponents: ReturnType<typeof estimateDominantPeriods> = [];
-      try {
-        spectralComponents = estimateDominantPeriods(spectrumSamples, FPS, {
-          minPeriodSec: MEASURE_MIN_PERIOD_SEC,
-          maxPeriodSec: MEASURE_MAX_PERIOD_SEC,
-          coarseStepSec: WAVE_PERIOD_STEP_SEC,
-          maxComponents: 3,
-          cycleWindowSec:
-            referenceTemporalCoverage.durationSec *
-            referenceTemporalCoverage.coverage,
-          minCycleCount: MIN_COMPLETE_WAVE_CYCLES,
-        });
-      } catch {
-        spectralComponents = [];
-      }
-
-      /**
-       * Water-cell period fits for one section. Each of the 2x2 ROI cells
-       * carries its own brightness series, so every section produces up to
-       * four independent water period estimates.
-       */
-      const waterFitsForSection = (
-        sectionIndex: number,
-        sectionFrames: AnalysisFrame[],
-        coverage: { durationSec: number; coverage: number }
-      ): WaterCellPeriodFit[] => {
-      const periodMeasurementBounds = measurementTimeBounds(sectionIndex);
-      const periodFrames = sectionFrames;
-      const referenceTemporalCoverage = coverage;
-      const acceptedReferenceFrameIndices = new Set(
-        periodFrames.map((frame) => frame.frameIndex)
+      const spectrumSamples = waveSamples(periodFrames);
+      const spectralComponents = estimateBallPeriodComponents(
+        spectrumSamples,
+        referenceTemporalCoverage,
+        FPS
       );
-      const referenceWaterStripSamples = waterStripSamples.filter(
-        (sample) =>
-          sample.timeSec >= periodMeasurementBounds.startSec &&
-          sample.timeSec < periodMeasurementBounds.endSec &&
-          acceptedReferenceFrameIndices.has(sample.frameIndex)
-      );
-      // One fit per grid cell: four independent water period estimates.
-      const waterStripFits: WaterCellPeriodFit[] = Array.from(
-        new Set(referenceWaterStripSamples.map((sample) => sample.regionId))
-      )
-        .map((regionId): WaterCellPeriodFit | null => {
-          const angleSamples = referenceWaterStripSamples.filter(
-            (sample) => sample.regionId === regionId
-          );
-          if (angleSamples.length < MIN_FIT_SAMPLES) return null;
-          try {
-            // Every appearance channel this cell can offer becomes its own
-            // time series. A wave rolling through changes the cell's
-            // brightness, its saturation, its hue and its colour balance, and
-            // each of those is an independent look at the same passing wave.
-            const CHANNELS = [
-              ["brightness", (x: WaterStripSample) => x.brightness],
-              ["saturation", (x: WaterStripSample) => x.saturation],
-              ["hue", (x: WaterStripSample) => x.hueShift],
-              ["r", (x: WaterStripSample) => x.rn],
-              ["g", (x: WaterStripSample) => x.gn],
-              ["b", (x: WaterStripSample) => x.bn],
-            ] as const;
-
-            const channelEstimates: PeriodEstimate[] = [];
-            for (const [name, read] of CHANNELS) {
-              // Same as the ball: measured values go to the fit, with only
-              // samples that jumped away from their neighbours dropped.
-              const filtered = dropRapidOutliers(
-                angleSamples.map((sample) => ({
-                  frameIndex: sample.frameIndex,
-                  timeSec: sample.timeSec,
-                  y: read(sample),
-                })),
-                FPS
-              ).samples;
-              if (filtered.length < MIN_FIT_SAMPLES) continue;
-              let channelComponent;
-              try {
-                channelComponent = usableWaveComponent(
-                  estimateDominantPeriods(filtered, FPS, {
-                    minPeriodSec: MEASURE_MIN_PERIOD_SEC,
-                    maxPeriodSec: MEASURE_MAX_PERIOD_SEC,
-                    coarseStepSec: WAVE_PERIOD_STEP_SEC,
-                    maxComponents: 3,
-                    cycleWindowSec:
-                      referenceTemporalCoverage.durationSec *
-                      referenceTemporalCoverage.coverage,
-                    minCycleCount: MIN_COMPLETE_WAVE_CYCLES,
-                    minConfidence: 0.05,
-                  })
-                );
-              } catch {
-                continue;
-              }
-              if (!channelComponent) continue;
-              channelEstimates.push({
-                source: `${regionId}:${name}`,
-                period: channelComponent.period,
-                strength: channelComponent.confidence,
-              });
-            }
-
-            // One period for the cell, from whichever channels agree. A
-            // channel that saw nothing coherent — hue on flat grey water, for
-            // instance — simply fails to join the agreeing group.
-            const cellConsensus = combinePeriodEstimates(channelEstimates, {
-              minPeriod: WAVE_MIN_PERIOD_SEC,
-              maxPeriod: WAVE_MAX_PERIOD_SEC,
-            }) ?? combinePeriodEstimates(channelEstimates);
-            if (!cellConsensus) return null;
-            const component = {
-              period: cellConsensus.period,
-              frequency: 1 / cellConsensus.period,
-              // Averaging several agreeing channels is better evidence than
-              // any one of them, so the cell's confidence is their mean.
-              confidence:
-                cellConsensus.strength / cellConsensus.accepted.length,
-              cycleCount:
-                (referenceTemporalCoverage.durationSec *
-                  referenceTemporalCoverage.coverage) /
-                cellConsensus.period,
-              periodUncertaintySec: cellConsensus.spread * cellConsensus.period,
-              splitPeriodDifferenceSec: 0,
-              agreeingChannels: cellConsensus.accepted.length,
-              channels: cellConsensus.accepted.map((item) => item.source),
-            };
-            const acceptedUsableFraction =
-              angleSamples.reduce(
-                (sum, sample) => sum + sample.usableFraction,
-                0
-              ) / angleSamples.length;
-            const frameCoverage = Math.min(
-              1,
-              angleSamples.length / Math.max(1, periodFrames.length)
-            );
-            return {
-              regionId,
-              period: component.period,
-              frequency: component.frequency,
-              confidence: component.confidence,
-              cycleCount: component.cycleCount,
-              samples: angleSamples.length,
-              meanUsableFraction: acceptedUsableFraction * frameCoverage,
-              periodUncertaintySec: component.periodUncertaintySec,
-              splitPeriodDifferenceSec: component.splitPeriodDifferenceSec,
-              agreeingChannels: component.agreeingChannels,
-              channels: component.channels,
-            };
-          } catch {
-            return null;
-          }
-        })
-        .filter((fit): fit is WaterCellPeriodFit => fit !== null);
-        return waterStripFits;
-      };
 
       // Step 16 measures water in every section. Only section 1 feeds the
       // period selection today; step 17 is what combines the rest.
@@ -2053,17 +1694,12 @@ export default function ProcessingScreen() {
           continue;
         }
         waterFitsBySection.push(
-          waterFitsForSection(
+          waterCellPeriodFits(
             s,
             sectionFrames,
-            assessTemporalCoverage(
-              sectionFrames.map((frame) => ({
-                frameIndex: frame.frameIndex,
-                timeSec: frame.timeSec,
-                y: frame.yWave,
-              })),
-              FPS
-            )
+            assessTemporalCoverage(waveSamples(sectionFrames), FPS),
+            waterStripSamples,
+            FPS
           )
         );
       }
@@ -2076,52 +1712,14 @@ export default function ProcessingScreen() {
             measurementTimeBounds(periodMeasurementIndex).endSec
       );
 
-      /**
-       * Step 17: the four grid-cell periods plus the ball period, combined
-       * into one number. Strength is what each detector actually had to go on
-       * — how well the sine fitted, and for water how much clean water the
-       * cell could see.
-       */
-      const sectionPeriodEstimates = (
-        sectionIndex: number,
-        ballComponentForSection?: {
-          period: number;
-          confidence: number;
-          powerShare: number;
-        }
-      ): PeriodEstimate[] => {
-        const estimates: PeriodEstimate[] = (
-          waterFitsBySection[sectionIndex] ?? []
-        ).map((fit) => ({
-          source: fit.regionId ?? "water",
-          period: fit.period,
-          strength: Math.max(
-            0,
-            fit.confidence * fit.meanUsableFraction
-          ),
-        }));
-        if (ballComponentForSection) {
-          estimates.push({
-            source: "ball",
-            period: ballComponentForSection.period,
-            strength: Math.max(
-              0,
-              ballComponentForSection.confidence *
-                ballComponentForSection.powerShare
-            ),
-          });
-        }
-        return estimates;
-      };
-
-      const ballComponent = usableWaveComponent(spectralComponents);
+      // Components come strongest first; the strongest is the ball's period.
+      const ballComponent = spectralComponents[0];
       const referenceEstimates = sectionPeriodEstimates(
-        periodMeasurementIndex,
+        waterFitsBySection[periodMeasurementIndex] ?? [],
         ballComponent
       );
       const periodConsensus: PeriodConsensus | null = combinePeriodEstimates(
-        referenceEstimates,
-        { minPeriod: WAVE_MIN_PERIOD_SEC, maxPeriod: WAVE_MAX_PERIOD_SEC }
+        referenceEstimates
       );
 
       if (!periodConsensus) {
@@ -2140,17 +1738,14 @@ export default function ProcessingScreen() {
 
       const ballPeriod = ballComponent?.period ?? periodConsensus.period;
       const calculationPeriod = periodConsensus.period;
-      if (
-        ballComponent &&
-        ballComponent.cycleCount < MIN_COMPLETE_WAVE_CYCLES
-      ) {
-      }
       // Every section combines its own five numbers, so the reference result
       // can be read against the rest of the recording.
       const consensusBySection = framesByMeasurement.map((_frames, index) =>
         combinePeriodEstimates(
-          sectionPeriodEstimates(index, index === 0 ? ballComponent : undefined),
-          { minPeriod: WAVE_MIN_PERIOD_SEC, maxPeriod: WAVE_MAX_PERIOD_SEC }
+          sectionPeriodEstimates(
+            waterFitsBySection[index] ?? [],
+            index === 0 ? ballComponent : undefined
+          )
         )
       );
 
@@ -2163,8 +1758,8 @@ export default function ProcessingScreen() {
           FPS,
           ballPeriod,
           {
-            minPeriodSec: WAVE_MIN_PERIOD_SEC,
-            maxPeriodSec: WAVE_MAX_PERIOD_SEC,
+            minPeriodSec: MEASURE_MIN_PERIOD_SEC,
+            maxPeriodSec: MEASURE_MAX_PERIOD_SEC,
             coarseStepSec: WAVE_PERIOD_STEP_SEC,
             cycleWindowSec: SEGMENT_SEC,
             minCycleCount: MIN_COMPLETE_WAVE_CYCLES,
@@ -2178,7 +1773,14 @@ export default function ProcessingScreen() {
         measurementIndex: number;
         period: number;
         periodConf: number;
+        /** Vertical amplitude with the surge leak removed. */
         amplitudeM: number;
+        /** Apx in metres before the surge correction. */
+        measuredAmplitudeM: number;
+        surgeLeakFactor: number;
+        tanDepression: number;
+        averagedDiameterPx: number;
+        scaleRatio: number;
         amplitudePx: number;
         driftPxPerSec: number;
         rangeM: number;
@@ -2195,109 +1797,68 @@ export default function ProcessingScreen() {
       const segments: Segment[] = [];
 
       for (let s = 0; s < numSegments; s++) {
-        const segmentFrames = framesByMeasurement[s] ?? [];
-        if (segmentFrames.length < MIN_FIT_SAMPLES) continue;
-        const segmentTemporal = assessTemporalCoverage(
-          segmentFrames.map((frame) => ({
-            frameIndex: frame.frameIndex,
-            timeSec: frame.timeSec,
-            y: frame.yWave,
-          })),
+        const scaleInput = sectionScaleInputs[s];
+        if (!scaleInput || !sectionScales[s]) continue;
+        // The anchor circle caught the ball at one moment of its swing; the
+        // scale is rescaled to where it sat on average over the section.
+        const averagedPlacement = sectionAveragedPlacement(
+          framesByMeasurement[s] ?? [],
+          scaleInput,
+          measurementTimeBounds(s).startSec,
+          calculationPeriod,
           FPS
         );
-        const effectiveSegmentDurationSec =
-          segmentTemporal.durationSec * segmentTemporal.coverage;
-        if (
-          segmentTemporal.coverage < RELAXED_MIN_TRACKING_COVERAGE ||
-          effectiveSegmentDurationSec <
-            calculationPeriod * RELAXED_SEGMENT_CYCLE_FRACTION
-        ) {
-          continue;
-        }
-
-        // MAD-based outlier reject on pixel diameter: kill splash /
-        // partial-occlusion frames before they bias either distance
-        // (medPixD) or amplitude (fit residuals). 1.4826 × 2.5 ≈ 3.7σ
-        // equivalent for normal-distributed noise; floor MAD at 0.5 px
-        // to avoid over-pruning when the segment is genuinely tight.
-        const segPixD = segmentFrames.map((frame) => frame.smoothedPixD);
-        const medSeg = median(segPixD);
-        const mad = median(segPixD.map((v) => Math.abs(v - medSeg)));
-        const cut = Math.max(0.5, 1.4826 * 2.5 * mad);
-        let filteredFrames = segmentFrames.filter(
-          (frame) => Math.abs(frame.smoothedPixD - medSeg) <= cut
-        );
-        if (filteredFrames.length < MIN_FIT_SAMPLES) {
-          filteredFrames = segmentFrames;
-        }
-
-        const segmentSamples = filteredFrames.map((frame) => ({
-          frameIndex: frame.frameIndex,
-          timeSec: frame.timeSec,
-          y: frame.yWave,
-        }));
-
-        const scale = sectionScales[s];
+        const scale = buildSectionScale({
+          ...scaleInput,
+          x: averagedPlacement.x,
+          y: averagedPlacement.y,
+          pixelDiameter: averagedPlacement.diameterPx,
+        });
         if (!scale) continue;
         // One agreed period for the whole measurement, so every section is
         // fitted at the same frequency and their amplitudes are comparable.
-        let fit;
-        try {
-          fit = fitSineAtFrequency(
-            segmentSamples,
-            FPS,
-            1 / calculationPeriod
-          );
-        } catch {
-          continue;
-        }
-
-        const medPixD = median(
-          filteredFrames.map((frame) => frame.smoothedPixD)
+        const measured = measureSectionAmplitude(
+          framesByMeasurement[s] ?? [],
+          calculationPeriod,
+          scale,
+          FPS
         );
-        const angles = avgOrientationOverTimes(
-          filteredFrames.map((frame) => frame.timeSec)
-        );
-
-        // Apx -> Am, using this section's fixed metres-per-pixel and the
-        // camera-geometry correction for the downward tilt.
-        const amplitudePx = Number.isFinite(fit.amplitude)
-          ? fit.amplitude
-          : 0;
-        const amplitudeM = pixelAmplitudeToMetres(
-          amplitudePx,
-          scale.metresPerPixelAtBall,
-          scale.pitchDownRad
-        );
-        // Step 12: the range comes from RD1, the fixed PXD2 and the focal
-        // information, not from the per-frame tracked diameter.
+        // Step 12: the range comes from RD1, the section's PXD2 (averaged over
+        // the swing) and the focal information. Still one fixed value for the
+        // whole section, never the per-frame tracked diameter.
         const distanceM = scale.rangeM;
-        if (
-          !Number.isFinite(amplitudeM) ||
-          amplitudeM <= 0 ||
-          !Number.isFinite(distanceM) ||
-          distanceM < 0
-        ) {
+        if (!measured || !Number.isFinite(distanceM) || distanceM < 0) {
           continue;
         }
+        const angles = avgOrientationOverTimes(
+          measured.frames.map((frame) => frame.timeSec)
+        );
 
         segments.push({
           measurementIndex: s,
-          driftPxPerSec: Number.isFinite(fit.drift) ? fit.drift : 0,
+          driftPxPerSec: Number.isFinite(measured.fit.drift)
+            ? measured.fit.drift
+            : 0,
           period: calculationPeriod,
-          periodConf: fit.confidence,
-          amplitudeM,
-          amplitudePx,
+          periodConf: measured.fit.confidence,
+          // Replaced by the surge-corrected value once section 1 is known.
+          amplitudeM: measured.amplitudeM,
+          measuredAmplitudeM: measured.amplitudeM,
+          surgeLeakFactor: 1,
+          tanDepression: scale.tanDepression,
+          averagedDiameterPx: averagedPlacement.diameterPx,
+          scaleRatio: averagedPlacement.ratio,
+          amplitudePx: measured.amplitudePx,
           rangeM: scale.rangeM,
           metresPerPixel: scale.metresPerPixelAtBall,
           distanceM,
-          frameIndex: filteredFrames[0].frameIndex,
-          medPixD,
-          acceptedFrames: filteredFrames.length,
+          frameIndex: measured.frames[0].frameIndex,
+          medPixD: measured.medianDiameterPx,
+          acceptedFrames: measured.frames.length,
           pitchDeg: (angles.pitchDown * 180) / Math.PI,
           rollDeg: (angles.roll * 180) / Math.PI,
-          cleanDurationSec: segmentTemporal.durationSec,
-          temporalCoverage: segmentTemporal.coverage,
+          cleanDurationSec: measured.temporal.durationSec,
+          temporalCoverage: measured.temporal.coverage,
         });
       }
 
@@ -2351,6 +1912,25 @@ export default function ProcessingScreen() {
         return;
       }
 
+      // The ball's toward/away surge reads as height from a camera above the
+      // water. Section 1 sits at the pinned Z_S, so it is corrected outright;
+      // every later section's correction is solved together with its own kh.
+      const referenceSurge = correctReferenceAmplitudeForSurge(
+        referenceSegment.measuredAmplitudeM,
+        referenceSegment.tanDepression
+      );
+      for (const segment of segments) {
+        const surge =
+          segment === referenceSegment
+            ? referenceSurge
+            : correctSectionAmplitudeForSurge(
+                segment.measuredAmplitudeM,
+                segment.tanDepression,
+                referenceSurge.amplitudeM
+              );
+        segment.amplitudeM = surge.amplitudeM;
+        segment.surgeLeakFactor = surge.leakFactor;
+      }
 
       setProgress(95);
 
@@ -2473,7 +2053,7 @@ export default function ProcessingScreen() {
         rejectedFrames,
         leftoverFrames,
         referenceDiameterPx: Math.round(referenceDiameterPx * 10) / 10,
-        amplitudeModel: "fixed-pxd2-vertical-projection-unfiltered",
+        amplitudeModel: "fixed-pxd2-vertical-projection-surge-corrected",
         waterRoiModel: "p2-centred-fifth-width-2x2",
         waterCellsBySection: waterFitsBySection.map((fits, index) => ({
           section: index + 1,
@@ -2481,7 +2061,7 @@ export default function ProcessingScreen() {
           periods: fits.map((fit) => Math.round(fit.period * 100) / 100),
           channels: fits.map((fit) => fit.agreeingChannels ?? 0),
         })),
-        rangeModel: "sphere-angular-size-fixed-pxd2",
+        rangeModel: "sphere-angular-size-section-averaged-pxd2",
         // Per-section evidence, so a section's depth can be read against the
         // tracking that produced it rather than against a whole-run average.
         sectionDiagnostics: segments.map((segment) => {
@@ -2530,13 +2110,21 @@ export default function ProcessingScreen() {
           rangeM: Math.round(segment.rangeM * 100) / 100,
           anchorDiameterPx:
             Math.round(
-              (sectionScales[segment.measurementIndex]?.anchorDiameterPx ?? 0) *
+              (sectionScales[segment.measurementIndex]?.diameterPx ?? 0) *
                 10
             ) / 10,
+          averagedDiameterPx: Math.round(segment.averagedDiameterPx * 10) / 10,
+          scaleRatio: Math.round(segment.scaleRatio * 1000) / 1000,
           metresPerPixel:
             Math.round(segment.metresPerPixel * 1e6) / 1e6,
           amplitudePx: Math.round(segment.amplitudePx * 100) / 100,
           amplitudeCm: Math.round(segment.amplitudeM * 1000) / 10,
+          measuredAmplitudeCm:
+            Math.round(segment.measuredAmplitudeM * 1000) / 10,
+          surgeLeakFactor: Math.round(segment.surgeLeakFactor * 1000) / 1000,
+          lineOfSightDeg:
+            Math.round((Math.atan(segment.tanDepression) * 180) / Math.PI * 10) /
+            10,
           pitchDeg: Math.round(segment.pitchDeg * 10) / 10,
           rollDeg: Math.round(segment.rollDeg * 10) / 10,
         })),

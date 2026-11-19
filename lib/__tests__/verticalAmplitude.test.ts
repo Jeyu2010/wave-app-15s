@@ -1,11 +1,16 @@
 import {
   MIN_PITCH_COSINE,
+  correctReferenceAmplitudeForSurge,
+  correctSectionAmplitudeForSurge,
   metresPerPixel,
   opticalDepthM,
   pixelAmplitudeToMetres,
+  surgeLeakFactor,
   verticalImageSignal,
 } from "../verticalAmplitude";
 import { reconstructBallWorldPosition } from "../ballGeometry";
+import { computeDepth, gOfZ } from "../depthSolver";
+import { G, G_ZS, Z_S } from "../../constants/physics";
 import { fitSine, type Sample } from "../signalAnalysis";
 
 const FOCAL_PX = 1600;
@@ -232,5 +237,66 @@ describe("fixed-scale reconstruction trap", () => {
       amplitudeM,
       2
     );
+  });
+});
+
+describe("surge leak correction", () => {
+  test("a camera at water level sees no leak", () => {
+    expect(surgeLeakFactor(0, 0.3)).toBe(1);
+    expect(correctReferenceAmplitudeForSurge(0.3, 0).amplitudeM).toBe(0.3);
+    expect(correctSectionAmplitudeForSurge(0.35, 0, 0.3).leakFactor).toBe(1);
+  });
+
+  test("the leak grows toward shore and with a steeper line of sight", () => {
+    expect(surgeLeakFactor(0.1, Z_S)).toBeCloseTo(
+      Math.sqrt(1 + (0.1 / Math.tanh(Z_S)) ** 2),
+      12
+    );
+    expect(surgeLeakFactor(0.1, 0.3)).toBeGreaterThan(surgeLeakFactor(0.1, Z_S));
+    expect(surgeLeakFactor(0.2, 0.3)).toBeGreaterThan(surgeLeakFactor(0.1, 0.3));
+  });
+
+  test("the reference section is corrected at the pinned Z_S", () => {
+    const corrected = correctReferenceAmplitudeForSurge(0.3, 0.12);
+    expect(corrected.kh).toBe(Z_S);
+    expect(corrected.amplitudeM * corrected.leakFactor).toBeCloseTo(0.3, 12);
+  });
+
+  test("a later section recovers its own kh, amplitude and depth", () => {
+    const periodSec = 8;
+    const trueKh = 0.35;
+    const tanDepression = 0.15;
+    const referenceAmplitudeM = 0.3;
+    const trueAmplitudeM =
+      referenceAmplitudeM * Math.sqrt(G_ZS / gOfZ(trueKh));
+    const measuredAmplitudeM =
+      trueAmplitudeM * surgeLeakFactor(tanDepression, trueKh);
+
+    const corrected = correctSectionAmplitudeForSurge(
+      measuredAmplitudeM,
+      tanDepression,
+      referenceAmplitudeM
+    );
+    expect(corrected.kh).toBeCloseTo(trueKh, 8);
+    expect(corrected.amplitudeM).toBeCloseTo(trueAmplitudeM, 10);
+    const trueDepthM =
+      (trueKh * G * Math.tanh(trueKh)) / ((2 * Math.PI) / periodSec) ** 2;
+    expect(
+      computeDepth(periodSec, referenceAmplitudeM, corrected.amplitudeM)
+    ).toBeCloseTo(trueDepthM, 6);
+  });
+
+  test("an amplitude no shallow depth explains is left for the solver to reject", () => {
+    const corrected = correctSectionAmplitudeForSurge(0.1, 0.1, 0.3);
+    expect(corrected.leakFactor).toBeGreaterThanOrEqual(1);
+    expect(() => computeDepth(8, 0.3, corrected.amplitudeM)).toThrow();
+  });
+
+  test("invalid amplitudes pass through unchanged", () => {
+    expect(correctSectionAmplitudeForSurge(0, 0.1, 0.3)).toEqual({
+      amplitudeM: 0,
+      kh: NaN,
+      leakFactor: 1,
+    });
   });
 });

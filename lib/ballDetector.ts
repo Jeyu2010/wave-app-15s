@@ -48,6 +48,10 @@ export type ColorProfile = {
     radiusUncertaintyPx?: number;
     circularity?: number;
     circleResidualPx?: number;
+    /** Share of a PXD2-sized ball the blob covers; below 1 when water hides part. */
+    visibleFraction?: number;
+    /** Water hid part of the ball, so its detected diameter reads small. */
+    partlyHidden?: boolean;
   };
   
   export type FrameResult = {

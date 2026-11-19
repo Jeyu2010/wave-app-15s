@@ -26,11 +26,27 @@ let lastDetections = {};
 let sectionAnchors = {};
 let waterRegions = {};
 
-// Candidate size gate, as multiples of the section's fixed PXD2.
+// Expected size range, as multiples of the section's fixed PXD2. A candidate
+// outside it is not rejected: a wave can cover most of the ball, or merge it
+// with same-coloured glare. It only sends the search wider to look for a
+// better candidate, and is kept if none turns up.
 const MIN_TRACK_SIZE_RATIO = 0.5;
 const MAX_TRACK_SIZE_RATIO = 2;
+// Smallest visible share of the ball worth treating as a candidate at all;
+// below this a blob is a speck of colour, not a covered ball.
+const MIN_VISIBLE_BALL_FRACTION = 1 / 16;
+// Below this visible share the blob's own circle fit is pulled toward the
+// part that shows, so the centre is refit with the known PXD2 radius instead.
+const OCCLUDED_BALL_FRACTION = 0.92;
+// A whole ball that merely drifted farther away is also small, but its
+// outline is still a clean circle. A covered one has a straight waterline
+// edge that its own circle fit cannot follow, so the fit residual tells the
+// two apart: about 0.4 px for a clean outline, over 1 px with a waterline.
+const OCCLUDED_MIN_RESIDUAL_PX = 0.6;
+const OCCLUDED_MIN_RESIDUAL_RATIO = 0.05;
+const KNOWN_RADIUS_REFINE_ITERATIONS = 10;
 // Search radii, also as multiples of PXD2. The wider pass runs only when the
-// first one found nothing acceptable.
+// first one found nothing acceptable, or only a candidate of unexpected size.
 const PRIMARY_SEARCH_DIAMETERS = 3;
 const EXPANDED_SEARCH_DIAMETERS = 4;
 // Confidence that settles the frame on the first pass, and the floor below
@@ -639,6 +655,111 @@ function refineBlobCircleFromMask(mask, w, h, blob) {
   };
 }
 
+/**
+ * Centre of a partly covered ball, from its known radius. Water hides part of
+ * the disc, so the visible blob's own circle sits toward the part that shows,
+ * and the straight edge where water cuts across can pass right through the
+ * true centre, so no weighting of a single fit separates the two kinds of
+ * edge. Instead every edge pixel votes for all the places a PXD2-sized ball's
+ * centre could be from it (a known-radius Hough transform). Votes from the
+ * exposed outline pile up on the true centre while votes from the waterline
+ * scatter. The winning cell is then refined by a fixed-radius least-squares
+ * fit to the edge pixels lying on that circle.
+ */
+function fitKnownRadiusCenter(mask, w, h, blob, radius) {
+  const points = [];
+  const minX = Math.max(0, blob.minX);
+  const maxX = Math.min(w - 1, blob.maxX);
+  const minY = Math.max(0, blob.minY);
+  const maxY = Math.min(h - 1, blob.maxY);
+  for (let y = minY; y <= maxY; y++) {
+    for (let x = minX; x <= maxX; x++) {
+      if (!mask[y * w + x]) continue;
+      const edge =
+        x === 0 || y === 0 || x === w - 1 || y === h - 1 ||
+        !mask[y * w + x - 1] || !mask[y * w + x + 1] ||
+        !mask[(y - 1) * w + x] || !mask[(y + 1) * w + x];
+      if (edge) points.push(x + 0.5, y + 0.5);
+    }
+  }
+  if (points.length < 12) return null;
+  // Edge pixel centres sit about half a pixel inside the drawn outline.
+  const edgeRadius = Math.max(0.5, radius - 0.5);
+
+  const cell = Math.max(0.5, radius / 24);
+  const originX = minX - radius - 1;
+  const originY = minY - radius - 1;
+  const gridW = Math.ceil((maxX - minX + 2 * radius + 3) / cell);
+  const gridH = Math.ceil((maxY - minY + 2 * radius + 3) / cell);
+  const votes = new Float32Array(gridW * gridH);
+  const angleCount = Math.max(16, Math.ceil((2 * Math.PI * edgeRadius) / cell));
+  for (let i = 0; i < points.length; i += 2) {
+    for (let k = 0; k < angleCount; k++) {
+      const angle = (2 * Math.PI * k) / angleCount;
+      const gx = Math.round(
+        (points[i] + edgeRadius * Math.cos(angle) - originX) / cell
+      );
+      const gy = Math.round(
+        (points[i + 1] + edgeRadius * Math.sin(angle) - originY) / cell
+      );
+      if (gx >= 0 && gy >= 0 && gx < gridW && gy < gridH) {
+        votes[gy * gridW + gx] += 1;
+      }
+    }
+  }
+  let bestVotes = -1;
+  let cx = 0;
+  let cy = 0;
+  for (let gy = 1; gy < gridH - 1; gy++) {
+    for (let gx = 1; gx < gridW - 1; gx++) {
+      let total = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          total += votes[(gy + dy) * gridW + gx + dx];
+        }
+      }
+      if (total > bestVotes) {
+        bestVotes = total;
+        cx = originX + gx * cell;
+        cy = originY + gy * cell;
+      }
+    }
+  }
+
+  const inlierTolerance = Math.max(1.5, 0.1 * radius);
+  for (
+    let iteration = 0;
+    iteration < KNOWN_RADIUS_REFINE_ITERATIONS;
+    iteration++
+  ) {
+    let a11 = 0, a12 = 0, a22 = 0, b1 = 0, b2 = 0, used = 0;
+    for (let i = 0; i < points.length; i += 2) {
+      const dx = points[i] - cx;
+      const dy = points[i + 1] - cy;
+      const distance = Math.hypot(dx, dy);
+      const residual = distance - edgeRadius;
+      if (distance < 1e-6 || Math.abs(residual) > inlierTolerance) continue;
+      const jx = -dx / distance;
+      const jy = -dy / distance;
+      a11 += jx * jx;
+      a12 += jx * jy;
+      a22 += jy * jy;
+      b1 -= jx * residual;
+      b2 -= jy * residual;
+      used++;
+    }
+    const det = a11 * a22 - a12 * a12;
+    if (used < 6 || !(Math.abs(det) > 1e-9)) break;
+    const stepX = (a22 * b1 - a12 * b2) / det;
+    const stepY = (a11 * b2 - a12 * b1) / det;
+    cx += stepX;
+    cy += stepY;
+    if (Math.hypot(stepX, stepY) < 0.01) break;
+  }
+  if (!Number.isFinite(cx) || !Number.isFinite(cy)) return null;
+  return { x: cx, y: cy };
+}
+
 // ---- WATER STRIP PERIOD SIGNAL ----
 
 function clampValue(value, lo, hi) {
@@ -657,7 +778,7 @@ function medianValue(values) {
 /**
  * The section's water ROI: a square of width frameWidth/5 centred on P2, split
  * into a 2x2 grid. Built once when the section starts and never moved, so the
- * cells sample the same patch of image for all 25 seconds even as the ball
+ * cells sample the same patch of image for the whole section even as the ball
  * drifts around inside them.
  */
 function buildWaterRoi(w, h, anchorX, anchorY) {
@@ -924,9 +1045,9 @@ function maskToCircle(mask, w, h, centerX, centerY, radius) {
 
 /**
  * Searches one circular region and returns the best candidate in it, already
- * circle-fitted and scored. Candidates outside the 0.5-2.0 PXD2 gate are
- * rejected here; widening the search can only find a different blob, it can
- * never make an undersized one pass.
+ * circle-fitted and scored. Size is scored, never used to reject: widening the
+ * search can only find a different, better blob, and never changes a small
+ * one's fitted size.
  */
 function searchRegionForBall(
   profile,
@@ -967,10 +1088,11 @@ function searchRegionForBall(
   // fusing it into neighbouring glare.
   const cleaned = dilate(bp.mask, bp.width, bp.height, 1);
 
-  // A candidate cannot reach 0.5*PXD2 without roughly a quarter of that
-  // disk's area, so anything far below it is noise rather than a fragment.
-  const gateArea = Math.PI * Math.pow((MIN_TRACK_SIZE_RATIO * pixelDiameter) / 2, 2);
-  const minBlobSize = Math.max(3, Math.round(gateArea * 0.25));
+  const ballArea = Math.PI * Math.pow(pixelDiameter / 2, 2);
+  const minBlobSize = Math.max(
+    3,
+    Math.round(ballArea * MIN_VISIBLE_BALL_FRACTION)
+  );
   const blobs = findBlobs(
     cleaned,
     bp.width,
@@ -983,8 +1105,6 @@ function searchRegionForBall(
   if (blobs.length === 0) return null;
 
   const sp = getSensParams(profile);
-  const minDiameter = MIN_TRACK_SIZE_RATIO * pixelDiameter;
-  const maxDiameter = MAX_TRACK_SIZE_RATIO * pixelDiameter;
   const ranked = blobs
     .slice()
     .sort(function(a, b) {
@@ -1004,15 +1124,43 @@ function searchRegionForBall(
       bp.height,
       candidate
     );
-    if (circle.diameter < minDiameter || circle.diameter > maxDiameter) {
-      continue;
-    }
     const radius = circle.diameter / 2;
     const relativeResidual = circle.residualPx / Math.max(1, radius);
     if (relativeResidual > 1) continue;
 
-    const centerX = cropX + circle.x;
-    const centerY = cropY + circle.y;
+    // Size is evidence here, never a gate: a mostly covered ball is still the
+    // ball. When too little of it shows for its own circle to be trusted, its
+    // centre comes from the known PXD2 radius instead.
+    const visibleFraction = candidate.area / Math.max(1, ballArea);
+    let localX = circle.x;
+    let localY = circle.y;
+    const partlyHidden =
+      visibleFraction < OCCLUDED_BALL_FRACTION &&
+      circle.residualPx >
+        Math.max(
+          OCCLUDED_MIN_RESIDUAL_PX,
+          OCCLUDED_MIN_RESIDUAL_RATIO * (pixelDiameter / 2)
+        );
+    if (partlyHidden) {
+      const known = fitKnownRadiusCenter(
+        bp.mask,
+        bp.width,
+        bp.height,
+        candidate,
+        pixelDiameter / 2
+      );
+      // A sliver too thin to vote reliably can land far off; the true centre
+      // is never more than one ball radius from the visible part's own fit.
+      if (
+        known &&
+        Math.hypot(known.x - circle.x, known.y - circle.y) <= pixelDiameter / 2
+      ) {
+        localX = known.x;
+        localY = known.y;
+      }
+    }
+    const centerX = cropX + localX;
+    const centerY = cropY + localY;
     const distancePx = Math.hypot(
       centerX - searchCenterX,
       centerY - searchCenterY
@@ -1055,7 +1203,9 @@ function searchRegionForBall(
         localizationUncertaintyPx: circle.localizationUncertaintyPx,
         radiusUncertaintyPx: circle.radiusUncertaintyPx,
         circularity: candidate.circularity,
-        circleResidualPx: circle.residualPx
+        circleResidualPx: circle.residualPx,
+        visibleFraction: Math.min(1, visibleFraction),
+        partlyHidden: partlyHidden
       };
     }
   }
@@ -1098,13 +1248,18 @@ function detectBall(fallbackProfile, ballId, fullW, fullH, frameIndex, timeSec) 
     fullW,
     fullH
   );
-  if (primary && primary.confidence >= ACCEPT_CONFIDENCE) {
+  const primaryExpectedSize =
+    primary &&
+    primary.pixelDiameter >= MIN_TRACK_SIZE_RATIO * pixelDiameter &&
+    primary.pixelDiameter <= MAX_TRACK_SIZE_RATIO * pixelDiameter;
+  if (primary && primaryExpectedSize && primary.confidence >= ACCEPT_CONFIDENCE) {
     return updateTrack(ballId, primary, frameIndex, timeSec);
   }
 
-  // Poor or missing evidence: look again in a wider region for a different
-  // candidate. The expanded region contains the first one, so its best result
-  // supersedes it outright.
+  // Poor evidence, or a candidate outside the expected size: look again in a
+  // wider region for a better one. The expanded region contains the first, so
+  // whichever of the two scored higher wins, and an off-size candidate with
+  // nothing better around it is kept rather than discarded.
   const expanded = searchRegionForBall(
     profile,
     pixelDiameter,

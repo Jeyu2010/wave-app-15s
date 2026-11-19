@@ -4,15 +4,15 @@
  * Every cycle is an anchor/gap period followed by an analysis section. The gap
  * comes first, so the recording reads:
  *
- *   0–5 gap | 5–30 analysis | 30–35 gap | 35–60 analysis | 60–65 gap |
- *   65–90 analysis | 90–95 gap | 95–120 analysis | 120–125 gap | 125–150 analysis
+ *   0–5 gap | 5–60 analysis | 60–65 gap | 65–120 analysis |
+ *   120–125 gap | 125–180 analysis | 180–185 gap | 185–240 analysis
  *
- * The frame at the end of each gap (5, 35, 65, 95, 125 s) is that section's
- * Circling2 anchor. Recording force-stops at 150 s, which is exactly five
- * complete sections.
+ * The frame at the end of each gap (5, 65, 125, 185 s) is that section's
+ * Circling2 anchor. Recording force-stops at 240 s, which is exactly four
+ * complete sections. 55 s holds over four cycles of even a 12 s swell.
  */
 export const SECTION_GAP_SEC = 5;
-export const ANALYSIS_SECTION_SEC = 25;
+export const ANALYSIS_SECTION_SEC = 55;
 export const MEASUREMENT_CYCLE_SEC = SECTION_GAP_SEC + ANALYSIS_SECTION_SEC;
 /** A section is only usable once its full analysis window has been recorded. */
 export const FIRST_SECTION_END_SEC = SECTION_GAP_SEC + ANALYSIS_SECTION_SEC;
@@ -20,7 +20,7 @@ export const MIN_RECORDING_DURATION_SEC = FIRST_SECTION_END_SEC;
 export const MIN_RECORDING_DURATION_MS = MIN_RECORDING_DURATION_SEC * 1000;
 export const ANALYSIS_FRAME_INTERVAL_MS = 50;
 export const ANALYSIS_FRAME_RATE = 1000 / ANALYSIS_FRAME_INTERVAL_MS;
-export const MAX_ANALYZED_DURATION_SEC = 150;
+export const MAX_ANALYZED_DURATION_SEC = 240;
 export const MAX_ANALYSIS_SECTIONS = Math.floor(
   (MAX_ANALYZED_DURATION_SEC - FIRST_SECTION_END_SEC) / MEASUREMENT_CYCLE_SEC
 ) + 1;
@@ -49,7 +49,7 @@ export function samplesForDuration(
 }
 
 /**
- * Number of analysis sections whose full 25-second window was recorded.
+ * Number of analysis sections whose full 55-second window was recorded.
  * A section that the recording cut short is ignored entirely.
  */
 export function completeSegmentCount(
@@ -68,7 +68,7 @@ export function completeSegmentCount(
   );
 }
 
-/** Circling2 anchor time for one section: 5, 35, 65, 95, 125 s. */
+/** Circling2 anchor time for one section: 5, 65, 125, 185 s. */
 export function sectionAnchorTimeSec(sectionIndex: number): number {
   const safeIndex =
     Number.isFinite(sectionIndex) && sectionIndex > 0

@@ -46,6 +46,12 @@ export function filterCleanStationaryFrames<T extends WorldTrackingFrame>(
     exclusionRadiusSec?: number;
     minimumPhysicalSpeedLimitMps?: number;
     minimumDiameterSpeedLimitPerSec?: number;
+    /**
+     * The section's fixed PXD2. When given it replaces each frame's own
+     * detected diameter, which shrinks whenever a wave covers part of the
+     * ball and would otherwise make that frame look like a lurch.
+     */
+    referenceDiameterPx?: number;
   }
 ): StationaryFilterResult<T> {
   if (frames.length < 2) {
@@ -58,6 +64,12 @@ export function filterCleanStationaryFrames<T extends WorldTrackingFrame>(
     };
   }
   const maximumGapSec = options?.maximumGapSec ?? 0.75;
+  const referenceDiameterPx =
+    options?.referenceDiameterPx !== undefined &&
+    options.referenceDiameterPx > 0
+      ? options.referenceDiameterPx
+      : undefined;
+  const diameterOf = (frame: T) => referenceDiameterPx ?? frame.pixelDiameter;
   const exclusionRadiusSec = options?.exclusionRadiusSec ?? 0.35;
   const speeds: { physical: number; diameters: number }[] = [];
   for (let index = 1; index < frames.length; index++) {
@@ -77,7 +89,7 @@ export function filterCleanStationaryFrames<T extends WorldTrackingFrame>(
         ) / dt,
       diameters:
         Math.hypot(current.x - previous.x, current.y - previous.y) /
-        Math.max(1, (current.pixelDiameter + previous.pixelDiameter) / 2) /
+        Math.max(1, (diameterOf(current) + diameterOf(previous)) / 2) /
         dt,
     });
   }
@@ -107,7 +119,7 @@ export function filterCleanStationaryFrames<T extends WorldTrackingFrame>(
       frame.relativeRangeUncertainty > 0.2 ||
       (Number.isFinite(frame.circularity) && frame.circularity! < 0.18) ||
       (Number.isFinite(frame.circleResidualPx) &&
-        frame.circleResidualPx! > frame.pixelDiameter * 0.35);
+        frame.circleResidualPx! > diameterOf(frame) * 0.35);
     return !nearMovement && !poorCircle;
   });
   return {

@@ -24,37 +24,37 @@ const VIDEO_HEIGHT = 1920;
 
 describe("Circling2 anchor plan", () => {
   test("offers one anchor per complete section, in order", () => {
-    expect(circling2AnchorPlan(150_000).map((a) => a.anchorTimeSec)).toEqual([
-      5, 35, 65, 95, 125,
+    expect(circling2AnchorPlan(240_000).map((a) => a.anchorTimeSec)).toEqual([
+      5, 65, 125, 185,
     ]);
-    expect(circling2AnchorPlan(30_000).map((a) => a.anchorTimeSec)).toEqual([5]);
-    expect(circling2AnchorPlan(60_000).map((a) => a.anchorTimeSec)).toEqual([
-      5, 35,
+    expect(circling2AnchorPlan(60_000).map((a) => a.anchorTimeSec)).toEqual([5]);
+    expect(circling2AnchorPlan(120_000).map((a) => a.anchorTimeSec)).toEqual([
+      5, 65,
     ]);
-    expect(circling2AnchorPlan(90_000).map((a) => a.anchorTimeSec)).toEqual([
-      5, 35, 65,
+    expect(circling2AnchorPlan(180_000).map((a) => a.anchorTimeSec)).toEqual([
+      5, 65, 125,
     ]);
   });
 
   test("never offers an anchor for a section that was cut short", () => {
-    expect(circling2AnchorPlan(29_999)).toEqual([]);
-    expect(circling2AnchorPlan(59_999).map((a) => a.anchorTimeSec)).toEqual([5]);
-    expect(circling2AnchorPlan(149_999).map((a) => a.anchorTimeSec)).toEqual([
-      5, 35, 65, 95,
+    expect(circling2AnchorPlan(59_999)).toEqual([]);
+    expect(circling2AnchorPlan(119_999).map((a) => a.anchorTimeSec)).toEqual([5]);
+    expect(circling2AnchorPlan(239_999).map((a) => a.anchorTimeSec)).toEqual([
+      5, 65, 125,
     ]);
     expect(circling2AnchorPlan(0)).toEqual([]);
     expect(circling2AnchorPlan(NaN)).toEqual([]);
   });
 
   test("numbers sections from zero so they line up with analysis windows", () => {
-    expect(circling2AnchorPlan(150_000).map((a) => a.sectionIndex)).toEqual([
-      0, 1, 2, 3, 4,
+    expect(circling2AnchorPlan(240_000).map((a) => a.sectionIndex)).toEqual([
+      0, 1, 2, 3,
     ]);
   });
 });
 
 describe("Circling2 selection storage", () => {
-  const anchor = { sectionIndex: 1, anchorTimeSec: 35 };
+  const anchor = { sectionIndex: 1, anchorTimeSec: 65 };
 
   test("stores P2 and PXD2 in recorded-video pixels", () => {
     const selection = buildCircling2Selection(
@@ -74,7 +74,7 @@ describe("Circling2 selection storage", () => {
     expect(selection.normalizedCenterY).toBeCloseTo(0.5, 10);
     expect(selection.normalizedDiameter).toBeCloseTo(54 / VIDEO_WIDTH, 10);
     expect(selection.sectionIndex).toBe(1);
-    expect(selection.anchorTimeSec).toBe(35);
+    expect(selection.anchorTimeSec).toBe(65);
   });
 
   test("carries the section's appearance profile alongside the geometry", () => {

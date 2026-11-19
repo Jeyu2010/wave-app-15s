@@ -65,8 +65,8 @@ export default function BallSeedScreen() {
   const handedOffRef = useRef(false);
   const webviewRef = useRef<WebView>(null);
 
-  // One anchor per complete analysis section: 5 s, then 35 s, 65 s, 95 s and
-  // 125 s as the recording gets longer. Incomplete sections are never offered.
+  // One anchor per complete analysis section: 5 s, then 65 s, 125 s and 185 s
+  // as the recording gets longer. Incomplete sections are never offered.
   const anchors = useMemo(
     () => circling2AnchorPlan(Number(videoDurationMs)),
     [videoDurationMs]

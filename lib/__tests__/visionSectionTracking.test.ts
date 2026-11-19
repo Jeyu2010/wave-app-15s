@@ -12,6 +12,7 @@ type Detection = {
   y: number;
   pixelDiameter: number;
   confidence: number;
+  visibleFraction?: number;
 } | null;
 
 type TrackerApi = {
@@ -183,6 +184,37 @@ function frameWithBall(
   return { width: FRAME_W, height: FRAME_H, data };
 }
 
+/**
+ * The same frame with water drawn over part of the ball: everything past a
+ * straight waterline, `covered` of the diameter in from the side `direction`
+ * points to.
+ */
+function coveredBall(
+  ballX: number,
+  ballY: number,
+  ballDiameter: number,
+  covered: number,
+  direction: [number, number]
+): ImageDataLike {
+  const image = frameWithBall(ballX, ballY, ballDiameter);
+  const length = Math.hypot(direction[0], direction[1]);
+  const ux = direction[0] / length;
+  const uy = direction[1] / length;
+  const waterline = ballDiameter / 2 - covered * ballDiameter;
+  for (let y = 0; y < FRAME_H; y++) {
+    for (let x = 0; x < FRAME_W; x++) {
+      if (Math.hypot(x - ballX, y - ballY) > ballDiameter / 2) continue;
+      if ((x - ballX) * ux + (y - ballY) * uy < waterline) continue;
+      const index = (y * FRAME_W + x) * 4;
+      const ripple = ((x * 7 + y * 13) % 11) - 5;
+      image.data[index] = 46 + ripple;
+      image.data[index + 1] = 72 + ripple;
+      image.data[index + 2] = 104 + ripple;
+    }
+  }
+  return image;
+}
+
 const PXD2 = 24;
 
 function seededTracker(): TrackerApi {
@@ -247,11 +279,41 @@ describe("section-anchored tracking", () => {
     expect(after.y).toBeCloseTo(before.y, 5);
   });
 
-  test("rejects a blob far outside the PXD2 size gate", () => {
+  test("keeps an oversized same-coloured patch instead of discarding it", () => {
+    // Size is evidence, not a gate: with nothing better in the wider search,
+    // a ball merged with same-coloured glare is still reported.
     const tracker = seededTracker();
-    // Same colour, but a huge patch: over 2*PXD2 across.
     tracker.setFrame(frameWithBall(210, 150, PXD2 * 3.2));
-    expect(tracker.detect(1, FRAME_W, FRAME_H)).toBeNull();
+    const detection = tracker.detect(1, FRAME_W, FRAME_H);
+    expect(detection).not.toBeNull();
+    expect(detection!.x).toBeCloseTo(210, -1);
+    expect(detection!.pixelDiameter).toBeGreaterThan(PXD2 * 2);
+  });
+
+  test.each([
+    ["from below", [0, 1], 0.5],
+    ["from the side", [1, 0], 0.65],
+    ["diagonally", [-1, 1], 0.8],
+    ["from above", [0, -1], 0.35],
+  ] as [string, [number, number], number][])(
+    "keeps a ball covered %s, centred where the whole ball is",
+    (_name, direction, covered) => {
+      const tracker = seededTracker();
+      tracker.setFrame(coveredBall(212, 156, PXD2, covered, direction));
+      const detection = tracker.detect(1, FRAME_W, FRAME_H);
+      expect(detection).not.toBeNull();
+      // The visible part's own centre is up to 5 px off at these covers.
+      expect(Math.hypot(detection!.x - 212, detection!.y - 156)).toBeLessThan(1);
+      expect(detection!.visibleFraction).toBeLessThan(0.92);
+    }
+  );
+
+  test("a whole ball that drifted farther keeps its own centre", () => {
+    const tracker = seededTracker();
+    tracker.setFrame(frameWithBall(212, 156, PXD2 * 0.85));
+    const detection = tracker.detect(1, FRAME_W, FRAME_H);
+    expect(detection).not.toBeNull();
+    expect(Math.hypot(detection!.x - 212, detection!.y - 156)).toBeLessThan(1);
   });
 
   test("ignores an obviously different colour at the same place", () => {

@@ -51,7 +51,7 @@ export type TemporalCoverage = {
   gapCount: number;
 };
 
-function medianNumber(values: number[]): number {
+export function medianNumber(values: number[]): number {
   if (values.length === 0) return 0;
   const sorted = values.slice().sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
@@ -146,13 +146,18 @@ export function medianSmoothSamplesByTime(
 }
 
 /** Householder QR least-squares solve. Avoids squaring the condition number. */
-function solveLeastSquaresQR(design: number[][], values: number[]): number[] {
+function solveLeastSquaresQR(
+  design: number[][],
+  values: number[],
+  /** The caller built `design` for this solve alone, so it may be overwritten. */
+  consumeDesign: boolean = false
+): number[] {
   const rowCount = design.length;
   const columnCount = design[0]?.length ?? 0;
   if (columnCount === 0 || rowCount < columnCount || values.length !== rowCount) {
     throw new Error("Least-squares system has invalid dimensions");
   }
-  const r = design.map((row) => row.slice());
+  const r = consumeDesign ? design : design.map((row) => row.slice());
   const qty = values.slice();
 
   for (let column = 0; column < columnCount; column++) {
@@ -208,6 +213,29 @@ function solveLeastSquaresQR(design: number[][], values: number[]): number[] {
   return solution;
 }
 
+/**
+ * Residual sum of squares of the trend-only fit C + D·t. It does not depend
+ * on the frequency, so a sweep that re-solves the same samples hundreds of
+ * times computes it once per sample set rather than once per frequency.
+ */
+const trendSseCache = new WeakMap<number[], { ts: number[]; sse: number }>();
+
+function trendSse(ts: number[], ys: number[]): number {
+  const cached = trendSseCache.get(ys);
+  if (cached && cached.ts === ts) return cached.sse;
+  const [trendC, trendD] = solveLeastSquaresQR(
+    ts.map((t) => [1, t]),
+    ys
+  );
+  let sse = 0;
+  for (let i = 0; i < ts.length; i++) {
+    const residual = ys[i] - (trendC + trendD * ts[i]);
+    sse += residual * residual;
+  }
+  trendSseCache.set(ys, { ts, sse });
+  return sse;
+}
+
 // Solve y(t) = C + D·t + a·sin(2πft) + b·cos(2πft) for fixed f.
 // Returns { beta = [C, D, a, b], sse, sst, n }.
 function solveAtFrequency(
@@ -217,31 +245,25 @@ function solveAtFrequency(
 ): { C: number; D: number; a: number; b: number; sse: number; sst: number } {
   const n = ts.length;
   const omega = 2 * Math.PI * frequency;
-  const design = ts.map((t) => [
-    1,
-    t,
-    Math.sin(omega * t),
-    Math.cos(omega * t),
-  ]);
-  const [C, D, a, b] = solveLeastSquaresQR(design, ys);
-  const [trendC, trendD] = solveLeastSquaresQR(
-    ts.map((t) => [1, t]),
-    ys
-  );
+  const sines = new Array<number>(n);
+  const cosines = new Array<number>(n);
+  const design = new Array<number[]>(n);
+  for (let i = 0; i < n; i++) {
+    sines[i] = Math.sin(omega * ts[i]);
+    cosines[i] = Math.cos(omega * ts[i]);
+    design[i] = [1, ts[i], sines[i], cosines[i]];
+  }
+  const [C, D, a, b] = solveLeastSquaresQR(design, ys, true);
 
   // Residuals
   let sse = 0;
-  let trendSse = 0;
   for (let i = 0; i < n; i++) {
-    const t = ts[i];
-    const yhat = C + D * t + a * Math.sin(omega * t) + b * Math.cos(omega * t);
+    const yhat = C + D * ts[i] + a * sines[i] + b * cosines[i];
     const r = ys[i] - yhat;
     sse += r * r;
-    const trendResidual = ys[i] - (trendC + trendD * t);
-    trendSse += trendResidual * trendResidual;
   }
 
-  return { C, D, a, b, sse, sst: trendSse };
+  return { C, D, a, b, sse, sst: trendSse(ts, ys) };
 }
 
 function refinePeriod(

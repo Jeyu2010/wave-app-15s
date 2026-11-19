@@ -4,12 +4,13 @@ function nOfZ(z: number): number {
   return 0.5 * (1 + (2 * z) / Math.sinh(2 * z));
 }
 
-function gOfZ(z: number): number {
+/** G(z) = n(z)·tanh(z), the shoaling function the solver inverts. */
+export function gOfZ(z: number): number {
   return nOfZ(z) * Math.tanh(z);
 }
 
-// The peak of G(z) is at z ≈ 1.2
-const Z_PEAK = 1.2;
+// The peak of G(z) is at z ≈ 1.2; the shallow branch is (0, Z_PEAK).
+export const Z_PEAK = 1.2;
 const G_MAX = gOfZ(Z_PEAK);
 
 /**
