@@ -5,6 +5,27 @@ video of a floating ball. It tracks the ball and the water around it, measures
 the waves, and works out how deep the water is at each spot. All analysis runs
 on the device.
 
+## Status
+
+WaveDepth is a finished, working app: it covers the whole measurement, from
+recording a video to reading the depths. It is also still growing, and I plan to
+improve it a lot. See [What's next](#whats-next).
+
+## What's in it now
+
+- **Full measurement flow:** register the ball, record, mark the ball, and get a
+  depth for every section.
+- **Longer sections:** up to four sections of 55 seconds each, so each one
+  catches several waves.
+- **Help with circling the ball:** a live edge-fit meter and a "Snap to ball
+  edge" button, because a circle that is slightly off changes the depth.
+- **Steadier tracking:** the ball is still followed when a wave covers part of it.
+- **Better scale:** each section uses the ball's average size over the whole
+  section instead of a single frame.
+- **Wave motion correction:** the wave's toward-and-away motion is removed from
+  the measured height.
+- **Seven languages,** plus a manual tab for typing in your own wave values.
+
 ## How to take a measurement
 
 1. **Register the ball.** Circle it in a close-up photo and enter its real
@@ -44,6 +65,13 @@ estimates and do not use them for navigation or safety decisions.
 - A wrong ball circle or diameter changes the scale, and small amplitude errors
   become larger depth errors.
 - The camera should face the incoming waves.
+
+## What's next
+
+- Test against surveyed depths at real beaches, and tune the app from the results.
+- Make the analysis faster.
+- Warn when a marked circle doesn't match the ball seen in the rest of the video.
+- Make results more reliable in difficult light, foam, and choppy water.
 
 ## Project layout
 
